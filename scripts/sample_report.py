@@ -13,8 +13,13 @@ from pathlib import Path
 # Allow running as `python scripts/sample_report.py` without installing.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from consumption_agent.models import DiscoveredTool, ProviderResult, UsageRecord
-from consumption_agent.report import build_markdown, markdown_to_html
+from consumption_agent.models import (
+    DiscoveredTool,
+    ProviderResult,
+    Subscription,
+    UsageRecord,
+)
+from consumption_agent.report import build_html, build_markdown
 
 START = date(2026, 6, 1)
 END = date(2026, 6, 30)
@@ -80,14 +85,29 @@ def main():
     discovered = [
         DiscoveredTool("Anthropic / Claude", "env var ANTHROPIC_ADMIN_KEY", True),
         DiscoveredTool("OpenAI / Codex / GPT", "env var OPENAI_ADMIN_KEY", True),
-        DiscoveredTool("Cursor", "config path ~/.cursor", False),
+        DiscoveredTool("Genspark", "config ~/.config/genspark; CLI `genspark`", False),
+        DiscoveredTool("Cursor", "config ~/.cursor", False),
         DiscoveredTool("Google Gemini", "env var GEMINI_API_KEY", False),
-        DiscoveredTool("Ollama", "config path ~/.ollama", False),
+        DiscoveredTool("Perplexity", "env var PERPLEXITY_API_KEY", False),
+        DiscoveredTool("Ollama", "config ~/.ollama; CLI `ollama`", False),
+    ]
+
+    subscriptions = [
+        Subscription("Claude Pro / Anthropic API", "active", "API + Pro", 20.0, "2026-03-01"),
+        Subscription("ChatGPT Plus / OpenAI API", "active", "Plus + API", 20.0, "2026-02-15"),
+        Subscription("Genspark", "active", "Plus", 24.99, "2026-05-10",
+                     notes="AI super-agent — no usage API, tracked as subscription."),
+        Subscription("Perplexity Pro", "trial", "Pro trial", 0.0, "2026-06-05",
+                     notes="Trial ends 2026-07-05."),
+        Subscription("Cursor", "cancelled", "Pro", 20.0, "2026-01-05",
+                     cancelled_on="2026-05-20", notes="Switched to Claude Code."),
+        Subscription("Midjourney", "cancelled", "Standard", 30.0, "2025-11-01",
+                     cancelled_on="2026-04-30", notes="No longer needed."),
     ]
 
     results = [anthropic, openai, copilot]
-    md = build_markdown(START, END, results, discovered)
-    html = markdown_to_html(md)
+    md = build_markdown(START, END, results, discovered, subscriptions)
+    html = build_html(START, END, results, discovered, subscriptions)
 
     out = Path(__file__).resolve().parent.parent / "reports"
     out.mkdir(exist_ok=True)

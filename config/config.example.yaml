@@ -17,3 +17,31 @@ delivery:
 report:
   # Where to drop generated artifacts (also committed by the GH Action).
   output_dir: "reports"
+
+# Declared subscriptions — for tools whose billing has no usable API, and to
+# keep a record of CANCELLED tools so the report shows the full picture.
+# status: active | cancelled | trial
+subscriptions:
+  - name: "Claude Pro / Anthropic API"
+    status: active
+    plan: "API + Pro"
+    monthly_usd: 20.0
+    started: "2026-03-01"
+  - name: "ChatGPT Plus / OpenAI API"
+    status: active
+    plan: "Plus + API"
+    monthly_usd: 20.0
+    started: "2026-02-15"
+  - name: "Genspark"
+    status: active
+    plan: "Plus"
+    monthly_usd: 24.99
+    started: "2026-05-10"
+    notes: "AI agent / super-agent. No usage API — tracked as subscription."
+  - name: "Cursor"
+    status: cancelled
+    plan: "Pro"
+    monthly_usd: 20.0
+    started: "2026-01-05"
+    cancelled_on: "2026-05-20"
+    notes: "Switched to Claude Code; kept here for cost history."

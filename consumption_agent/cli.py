@@ -8,11 +8,11 @@ from pathlib import Path
 import click
 
 from consumption_agent import REPORTING_EPOCH, __version__
-from consumption_agent.config import load_config, mask, env
+from consumption_agent.config import load_config, load_subscriptions, mask, env
 from consumption_agent.delivery import deliver
 from consumption_agent.discovery import discover as discover_tools
 from consumption_agent.providers import ALL_PROVIDERS, build_enabled
-from consumption_agent.report import build_markdown, markdown_to_html
+from consumption_agent.report import build_html, build_markdown
 
 _EPOCH = datetime.strptime(REPORTING_EPOCH, "%Y-%m-%d").date()
 _REPORTS_DIR = Path(__file__).resolve().parent.parent / "reports"
@@ -61,9 +61,10 @@ def report(start, end, no_send):
 
     configured = {p.name for p in providers}
     discovered = discover_tools(configured)
+    subscriptions = load_subscriptions(config)
 
-    md = build_markdown(start_d, end_d, results, discovered)
-    html = markdown_to_html(md)
+    md = build_markdown(start_d, end_d, results, discovered, subscriptions)
+    html = build_html(start_d, end_d, results, discovered, subscriptions)
 
     _REPORTS_DIR.mkdir(exist_ok=True)
     stamp = f"{start_d}_{end_d}"

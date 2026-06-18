@@ -21,7 +21,28 @@ def load_config() -> dict:
 
     config.setdefault("providers", {})
     config.setdefault("delivery", {})
+    config.setdefault("subscriptions", [])
     return config
+
+
+def load_subscriptions(config: dict) -> list:
+    """Build Subscription objects from config (active + cancelled)."""
+    from consumption_agent.models import Subscription
+
+    subs = []
+    for raw in config.get("subscriptions", []) or []:
+        subs.append(
+            Subscription(
+                name=raw.get("name", "unknown"),
+                status=raw.get("status", "active"),
+                plan=raw.get("plan", ""),
+                monthly_usd=raw.get("monthly_usd"),
+                started=raw.get("started", ""),
+                cancelled_on=raw.get("cancelled_on", ""),
+                notes=raw.get("notes", ""),
+            )
+        )
+    return subs
 
 
 def env(name: str, default: str | None = None) -> str | None:
