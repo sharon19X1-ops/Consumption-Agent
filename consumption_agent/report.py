@@ -240,6 +240,16 @@ def _esc(s) -> str:
     return html.escape(str(s))
 
 
+# Known subscription statuses → CSS chip class. Anything else is rendered with
+# the neutral "no" class so hostile config can't inject markup via class attrs.
+_STATUS_CLASSES = {"active", "cancelled", "trial"}
+
+
+def _status_class(status: str) -> str:
+    s = (status or "").lower()
+    return s if s in _STATUS_CLASSES else "no"
+
+
 def _bar_chart(rows) -> str:
     """Horizontal cost bars for the top tools by spend."""
     items = sorted(rows, key=lambda r: r[5], reverse=True)[:8]
@@ -326,7 +336,7 @@ def build_html(
                  "<th>Notes</th></tr></thead><tbody>")
         for s in subscriptions:
             cls = "cancelled-row" if not s.is_active else ""
-            chip = s.status.lower()
+            chip = _status_class(s.status)
             p.append(f"<tr class='{cls}'><td><b>{_esc(s.name)}</b></td>"
                      f"<td><span class='chip {chip}'>{_esc(s.status)}</span></td>"
                      f"<td>{_esc(s.plan or '—')}</td>"

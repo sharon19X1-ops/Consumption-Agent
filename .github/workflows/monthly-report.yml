@@ -2,9 +2,7 @@ name: Monthly Consumption Report
 
 on:
   schedule:
-    # 09:00 UTC on the 30th of each month.
-    - cron: "0 9 30 * *"
-    # Safety net: 09:00 UTC on the 1st (covers months without a 30th, e.g. Feb).
+    # 09:00 UTC on the 1st: report the calendar month that just ended.
     - cron: "0 9 1 * *"
   workflow_dispatch:
     inputs:
@@ -31,6 +29,10 @@ jobs:
 
       - name: Generate and deliver report
         env:
+          # Inputs are passed via env (never inlined into the shell) and
+          # validated before use, so a crafted dispatch value can't run code.
+          INPUT_START: ${{ github.event.inputs.start }}
+          INPUT_END: ${{ github.event.inputs.end }}
           ANTHROPIC_ADMIN_KEY: ${{ secrets.ANTHROPIC_ADMIN_KEY }}
           OPENAI_ADMIN_KEY: ${{ secrets.OPENAI_ADMIN_KEY }}
           GITHUB_TOKEN: ${{ secrets.GH_METRICS_TOKEN }}
@@ -47,9 +49,19 @@ jobs:
           REPORT_SMS_TO: ${{ secrets.REPORT_SMS_TO }}
           REPORT_WHATSAPP_TO: ${{ secrets.REPORT_WHATSAPP_TO }}
         run: |
-          python -m consumption_agent report \
-            ${{ github.event.inputs.start && format('--start {0}', github.event.inputs.start) || '' }} \
-            ${{ github.event.inputs.end && format('--end {0}', github.event.inputs.end) || '' }}
+          set -euo pipefail
+          date_re='^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+
+          # Scheduled runs report the previous calendar month. Manual dispatch
+          # inputs override, but are validated as YYYY-MM-DD and passed as
+          # quoted argv — never interpolated into the shell.
+          if [ -n "${INPUT_START:-}" ] || [ -n "${INPUT_END:-}" ]; then
+            [[ "${INPUT_START:-}" =~ ${date_re} ]] || { echo "invalid start: ${INPUT_START:-}"; exit 1; }
+            [[ "${INPUT_END:-}"   =~ ${date_re} ]] || { echo "invalid end: ${INPUT_END:-}"; exit 1; }
+            python -m consumption_agent report --start "${INPUT_START}" --end "${INPUT_END}"
+          else
+            python -m consumption_agent report --last-month
+          fi
 
       - name: Commit generated reports
         run: |

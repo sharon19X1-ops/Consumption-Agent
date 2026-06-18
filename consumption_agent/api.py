@@ -38,6 +38,15 @@ app.add_middleware(
 )
 
 
+def safe_static_path(base: Path, path: str) -> Path | None:
+    """Resolve ``path`` under ``base``, or None if it escapes (path traversal)."""
+    base = base.resolve()
+    candidate = (base / path).resolve()
+    if candidate.is_file() and candidate.is_relative_to(base):
+        return candidate
+    return None
+
+
 def _parse(value: str | None, fallback: date) -> date:
     if not value:
         return fallback
@@ -87,8 +96,9 @@ if _FRONTEND_DIST.exists():
 
     @app.get("/{path:path}")
     def _spa(path: str) -> FileResponse:
-        # Serve real files; fall back to index.html for client-side routes.
-        candidate = _FRONTEND_DIST / path
-        if candidate.is_file():
+        # Serve real files, but never escape the dist directory (path traversal).
+        candidate = safe_static_path(_FRONTEND_DIST, path)
+        if candidate is not None:
             return FileResponse(candidate)
-        return FileResponse(_FRONTEND_DIST / "index.html")
+        # Fall back to index.html for client-side routes.
+        return FileResponse(_FRONTEND_DIST.resolve() / "index.html")

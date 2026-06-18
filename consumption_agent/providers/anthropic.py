@@ -15,7 +15,7 @@ import httpx
 
 from consumption_agent.config import env
 from consumption_agent.models import ProviderResult, UsageRecord
-from consumption_agent.providers.base import Provider
+from consumption_agent.providers.base import Provider, distribute_costs, paginate
 
 _BASE = "https://api.anthropic.com/v1/organizations"
 _API_VERSION = "2023-06-01"
@@ -55,35 +55,24 @@ class AnthropicProvider(Provider):
         }
         with httpx.Client(timeout=60) as client:
             url = f"{_BASE}/usage_report/messages"
-            while url:
-                resp = client.get(url, headers=self._headers(), params=params)
-                resp.raise_for_status()
-                payload = resp.json()
-                for bucket in payload.get("data", []):
-                    day = self._parse_day(bucket.get("starting_at"))
-                    for item in bucket.get("results", []):
-                        model = item.get("model") or "unknown"
-                        key = (day, model)
-                        rec = records.get(key)
-                        if rec is None:
-                            rec = UsageRecord(
-                                provider=self.name,
-                                tool=model,
-                                description=f"Anthropic Claude model: {model}",
-                                day=day,
-                            )
-                            records[key] = rec
-                        rec.input_tokens += int(item.get("uncached_input_tokens", 0))
-                        rec.input_tokens += int(item.get("cache_read_input_tokens", 0))
-                        rec.input_tokens += int(
-                            item.get("cache_creation_input_tokens", 0)
+            for bucket in paginate(client, url, params, self._headers()):
+                day = self._parse_day(bucket.get("starting_at"))
+                for item in bucket.get("results", []):
+                    model = item.get("model") or "unknown"
+                    key = (day, model)
+                    rec = records.get(key)
+                    if rec is None:
+                        rec = UsageRecord(
+                            provider=self.name,
+                            tool=model,
+                            description=f"Anthropic Claude model: {model}",
+                            day=day,
                         )
-                        rec.output_tokens += int(item.get("output_tokens", 0))
-                # Pagination
-                if payload.get("has_more") and payload.get("next_page"):
-                    params["page"] = payload["next_page"]
-                else:
-                    url = None
+                        records[key] = rec
+                    rec.input_tokens += int(item.get("uncached_input_tokens", 0))
+                    rec.input_tokens += int(item.get("cache_read_input_tokens", 0))
+                    rec.input_tokens += int(item.get("cache_creation_input_tokens", 0))
+                    rec.output_tokens += int(item.get("output_tokens", 0))
         return records
 
     def _merge_costs(self, usage: dict, start: date, end: date) -> None:
@@ -97,29 +86,13 @@ class AnthropicProvider(Provider):
         cost_by_day: dict[date, float] = {}
         with httpx.Client(timeout=60) as client:
             url = f"{_BASE}/cost_report"
-            while url:
-                resp = client.get(url, headers=self._headers(), params=params)
-                resp.raise_for_status()
-                payload = resp.json()
-                for bucket in payload.get("data", []):
-                    day = self._parse_day(bucket.get("starting_at"))
-                    for item in bucket.get("results", []):
-                        amount = float(item.get("amount", 0.0))
-                        cost_by_day[day] = cost_by_day.get(day, 0.0) + amount
-                if payload.get("has_more") and payload.get("next_page"):
-                    params["page"] = payload["next_page"]
-                else:
-                    url = None
+            for bucket in paginate(client, url, params, self._headers()):
+                day = self._parse_day(bucket.get("starting_at"))
+                for item in bucket.get("results", []):
+                    amount = float(item.get("amount", 0.0))
+                    cost_by_day[day] = cost_by_day.get(day, 0.0) + amount
 
-        # Distribute each day's total cost across that day's records by token share.
-        for day, day_cost in cost_by_day.items():
-            day_records = [r for (d, _), r in usage.items() if d == day]
-            total = sum(r.total_tokens for r in day_records) or 1
-            for r in day_records:
-                share = r.total_tokens / total
-                r.cost_usd = (r.cost_usd or 0.0) + day_cost * share
-                r.billing.setdefault("currency", "USD")
-                r.billing.setdefault("source", "anthropic_cost_report")
+        distribute_costs(self.name, usage, cost_by_day, "anthropic_cost_report")
 
     @staticmethod
     def _parse_day(value: str | None) -> date:

@@ -1,13 +1,12 @@
 """Command-line interface: report / discover / check."""
 from __future__ import annotations
 
-import calendar
 from datetime import date, datetime
 from pathlib import Path
 
 import click
 
-from consumption_agent import REPORTING_EPOCH, __version__
+from consumption_agent import REPORTING_EPOCH, __version__, service
 from consumption_agent.config import load_config, load_subscriptions, mask, env
 from consumption_agent.delivery import deliver
 from consumption_agent.discovery import discover as discover_tools
@@ -19,7 +18,12 @@ _REPORTS_DIR = Path(__file__).resolve().parent.parent / "reports"
 
 
 def _parse(d: str | None, fallback: date) -> date:
-    return datetime.strptime(d, "%Y-%m-%d").date() if d else fallback
+    if not d:
+        return fallback
+    try:
+        return datetime.strptime(d, "%Y-%m-%d").date()
+    except ValueError:
+        raise click.BadParameter(f"{d!r} is not a valid date (use YYYY-MM-DD)")
 
 
 def _clamp_epoch(d: date) -> date:
@@ -35,15 +39,20 @@ def cli():
 @cli.command()
 @click.option("--start", default=None, help="YYYY-MM-DD (defaults to month start).")
 @click.option("--end", default=None, help="YYYY-MM-DD (defaults to month end).")
+@click.option("--last-month", is_flag=True,
+              help="Report the previous calendar month (for scheduled runs).")
 @click.option("--no-send", is_flag=True, help="Generate but do not deliver.")
-def report(start, end, no_send):
+def report(start, end, last_month, no_send):
     """Generate (and deliver) a consumption report for a period."""
-    today = date.today()
-    month_start = today.replace(day=1)
-    month_end = today.replace(day=calendar.monthrange(today.year, today.month)[1])
+    if last_month:
+        default_start, default_end = service.previous_month_window()
+    else:
+        default_start, default_end = service.default_window()
 
-    start_d = _clamp_epoch(_parse(start, month_start))
-    end_d = _parse(end, month_end)
+    start_d = _clamp_epoch(_parse(start, default_start))
+    end_d = _parse(end, default_end)
+    if end_d < start_d:
+        raise click.BadParameter("end must be on or after start")
     click.echo(f"Reporting window: {start_d} → {end_d}")
 
     config = load_config()

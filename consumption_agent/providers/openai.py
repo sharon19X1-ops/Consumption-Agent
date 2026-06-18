@@ -15,7 +15,7 @@ import httpx
 
 from consumption_agent.config import env
 from consumption_agent.models import ProviderResult, UsageRecord
-from consumption_agent.providers.base import Provider
+from consumption_agent.providers.base import Provider, distribute_costs, paginate
 
 _BASE = "https://api.openai.com/v1/organizations"
 
@@ -42,21 +42,7 @@ class OpenAIProvider(Provider):
             return ProviderResult(self.name, ok=False, error=str(exc))
 
     def _paginate(self, client: httpx.Client, path: str, params: dict):
-        url = f"{_BASE}/{path}"
-        page = None
-        while True:
-            q = dict(params)
-            if page:
-                q["page"] = page
-            resp = client.get(url, headers=self._headers(), params=q)
-            resp.raise_for_status()
-            payload = resp.json()
-            for bucket in payload.get("data", []):
-                yield bucket
-            if payload.get("has_more") and payload.get("next_page"):
-                page = payload["next_page"]
-            else:
-                break
+        return paginate(client, f"{_BASE}/{path}", params, self._headers())
 
     def _fetch_usage(self, start: date, end: date) -> dict[tuple, UsageRecord]:
         records: dict[tuple, UsageRecord] = {}
@@ -105,11 +91,4 @@ class OpenAIProvider(Provider):
                     amount = float((item.get("amount") or {}).get("value", 0.0))
                     cost_by_day[day] = cost_by_day.get(day, 0.0) + amount
 
-        for day, day_cost in cost_by_day.items():
-            day_records = [r for (d, _), r in usage.items() if d == day]
-            total = sum(r.total_tokens for r in day_records) or 1
-            for r in day_records:
-                share = r.total_tokens / total
-                r.cost_usd = (r.cost_usd or 0.0) + day_cost * share
-                r.billing.setdefault("currency", "USD")
-                r.billing.setdefault("source", "openai_costs_api")
+        distribute_costs(self.name, usage, cost_by_day, "openai_costs_api")

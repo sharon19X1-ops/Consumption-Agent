@@ -137,12 +137,15 @@ so you know to fix the connection.
 
 ## Scheduled monthly run
 
-`.github/workflows/monthly-report.yml` runs on cron `0 9 30 * *`
-(09:00 UTC on the 30th). Add the credentials above as
+`.github/workflows/monthly-report.yml` runs on cron `0 9 1 * *`
+(09:00 UTC on the 1st) and reports the **previous calendar month**
+(`consumption-agent report --last-month`), so the window is always a complete
+month regardless of how many days each month has. Add the credentials above as
 **repository secrets** (Settings → Secrets and variables → Actions).
 
-Months without a 30th (February) are handled by an additional safety run on
-the 1st that reports the *previous* month if it hasn't been reported yet.
+A manual run (**Actions → Run workflow**) accepts optional `start`/`end`
+inputs; they are validated as `YYYY-MM-DD` and passed as quoted arguments
+(never interpolated into the shell).
 
 ---
 

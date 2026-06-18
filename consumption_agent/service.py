@@ -6,7 +6,7 @@ place so the CLI, the FastAPI endpoints, and tests all behave identically.
 from __future__ import annotations
 
 import calendar
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from consumption_agent import REPORTING_EPOCH
 from consumption_agent.config import load_config, load_subscriptions
@@ -23,6 +23,19 @@ def default_window(today: date | None = None) -> tuple[date, date]:
     today = today or date.today()
     start = today.replace(day=1)
     end = today.replace(day=calendar.monthrange(today.year, today.month)[1])
+    return max(start, _EPOCH), end
+
+
+def previous_month_window(today: date | None = None) -> tuple[date, date]:
+    """The full calendar month *before* ``today`` (clamped to the epoch).
+
+    Used by the scheduled job so a run on the 1st reports the month that just
+    ended, regardless of how many days the months have.
+    """
+    today = today or date.today()
+    first_this = today.replace(day=1)
+    end = first_this - timedelta(days=1)        # last day of previous month
+    start = end.replace(day=1)                   # first day of previous month
     return max(start, _EPOCH), end
 
 
