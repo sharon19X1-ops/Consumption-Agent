@@ -76,10 +76,25 @@ def main():
         "openai", ok=True,
         records=_make_records("openai", OPENAI_MODELS, "openai_costs_api", 22),
     )
-    # One provider intentionally failing, to show the connectivity alert.
+    # GitHub Copilot bills per seat (not tokens); metrics API reports
+    # seats/requests, so we record cost with zero tokens.
+    copilot_seats = 5
     copilot = ProviderResult(
-        "github_copilot", ok=False,
-        error="403 Forbidden — GH_METRICS_TOKEN lacks 'manage_billing:copilot' scope",
+        "github_copilot", ok=True,
+        records=[
+            UsageRecord(
+                provider="github_copilot",
+                tool="copilot-business",
+                description=f"GitHub Copilot Business — {copilot_seats} active seats "
+                            "($19/seat/mo; seat-based, no token usage)",
+                day=END,
+                input_tokens=0,
+                output_tokens=0,
+                cost_usd=round(copilot_seats * 19.0, 2),
+                billing={"source": "github_copilot_metrics_api", "currency": "USD",
+                         "account": "github-org-001", "seats": copilot_seats},
+            )
+        ],
     )
 
     discovered = [

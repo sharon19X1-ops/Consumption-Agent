@@ -1,18 +1,15 @@
 # AI Consumption Report — 2026-06-01 to 2026-06-30
 
-## ⚠️ Connectivity alerts
-
-- **github_copilot**: 403 Forbidden — GH_METRICS_TOKEN lacks 'manage_billing:copilot' scope
-
 ## Summary
 
 | Provider | Total tokens | Total cost |
 |----------|-------------:|-----------:|
 | anthropic | 18,682,581 | $233.34 |
 | openai | 20,313,988 | $48.11 |
-| **Usage total** | **38,996,569** | **$281.44** |
+| github_copilot | 0 | $95.00 |
+| **Usage total** | **38,996,569** | **$376.44** |
 | Active subscriptions | — | $64.99/mo |
-| **Grand total** | — | **$346.43** |
+| **Grand total** | — | **$441.43** |
 
 ## Detail by tool
 
@@ -24,6 +21,7 @@
 | openai | gpt-5 | OpenAI model: gpt-5 (general) | 4,677,096 / 1,520,006 | $21.05 | openai_costs_api |
 | openai | gpt-5-codex | OpenAI model: gpt-5-codex (Codex CLI coding agent) | 3,482,262 / 1,004,117 | $18.75 | openai_costs_api |
 | openai | o4-mini | OpenAI model: o4-mini (cheap reasoning) | 7,802,992 / 1,827,515 | $8.31 | openai_costs_api |
+| github_copilot | copilot-business | GitHub Copilot Business — 5 active seats ($19/seat/mo; seat-based, no token usage) | 0 / 0 | $95.00 | github_copilot_metrics_api |
 
 ## Subscriptions (incl. cancelled)
 
