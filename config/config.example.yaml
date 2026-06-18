@@ -1,0 +1,19 @@
+# Consumption Agent configuration.
+# Secrets live in .env (not here). This file is for non-secret tuning.
+
+# Earliest date to ever report on. Runs are clamped to this.
+reporting_epoch: "2026-06-01"
+
+providers:
+  anthropic:
+    enabled: true
+  openai:
+    enabled: true
+
+delivery:
+  # Channels auto-enable when their credentials exist in .env.
+  prefer: ["email", "whatsapp", "sms"]
+
+report:
+  # Where to drop generated artifacts (also committed by the GH Action).
+  output_dir: "reports"
