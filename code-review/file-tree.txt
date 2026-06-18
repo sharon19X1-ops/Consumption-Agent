@@ -35,4 +35,5 @@ pyproject.toml
 requirements.txt
 scripts/sample_report.py
 tests/test_api.py
+tests/test_fixes.py
 tests/test_report.py

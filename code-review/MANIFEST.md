@@ -3,8 +3,11 @@
 **Project:** Consumption Agent — tracks AI tool token consumption & cost; CLI
 report + monthly delivery + interactive web dashboard.
 **Branch under review:** `claude/admiring-volta-x0dpad`
-**Review commit:** `eda30a5`
+**Source snapshot in `full-source.patch`:** `267b524` (regenerated after fixes)
 **Reviewer:** Codex (adversarial)
+
+> **Round 2 status — all prior findings fixed** (commit `267b524`). See
+> "Findings resolved" below. The patch and this manifest now share the same SHA.
 
 > Goal: try to break this. Find correctness bugs, security holes, injection,
 > path traversal, unhandled errors, money-math mistakes, and unsafe handling of
@@ -12,10 +15,25 @@ report + monthly delivery + interactive web dashboard.
 
 ---
 
+## Findings resolved (round 1 → fixed in `267b524`)
+
+| ID | Finding | Fix | Test |
+|----|---------|-----|------|
+| P1 | Workflow shell injection via dispatch inputs | Inputs via `env:`, validated `YYYY-MM-DD`, passed as quoted argv; CLI also rejects bad dates | `test_cli_rejects_bad_date` |
+| P1 | SPA catch-all path traversal (`api.py`) | `safe_static_path()` resolves + requires `is_relative_to(dist)` | `test_safe_static_path_*` |
+| P1 | Scheduled run reported wrong/incomplete month | Single cron on the 1st + `report --last-month` (`previous_month_window`) | `test_previous_month_window_basic` |
+| P1 | Cost dropped when no matching token rows | `distribute_costs()` keeps an `unallocated` record; totals reconcile | `test_distribute_costs_*` |
+| P2 | Unbounded pagination could hang | shared `paginate()` with repeated-page + `MAX_PAGES` guard → `ok=False` | `test_paginate_*` |
+| P2 | Unescaped status in HTML `class` attr | `_status_class()` whitelist (`active/cancelled/trial`, else `no`) | `test_status_class_whitelist`, `test_build_html_no_class_breakout` |
+
+Full suite: **20 tests passing** (`pip install -r requirements.txt && python -m pytest -q`).
+
+---
+
 ## How to read this package
 
 - **`full-source.patch`** — the complete reviewable source as one unified diff
-  (empty tree → `eda30a5`), so you can review without cloning. 2,783 lines.
+  (empty tree → `267b524`), so you can review without cloning. ~3,000 lines.
 - **`file-tree.txt`** — flat inventory of every file in review scope.
 - This manifest — per-file locations + the specific things to attack.
 

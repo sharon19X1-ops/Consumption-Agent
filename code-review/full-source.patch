@@ -1,16 +1,14 @@
 diff --git a/.github/workflows/monthly-report.yml b/.github/workflows/monthly-report.yml
 new file mode 100644
-index 0000000..31b1edf
+index 0000000..e1ee8be
 --- /dev/null
 +++ b/.github/workflows/monthly-report.yml
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,72 @@
 +name: Monthly Consumption Report
 +
 +on:
 +  schedule:
-+    # 09:00 UTC on the 30th of each month.
-+    - cron: "0 9 30 * *"
-+    # Safety net: 09:00 UTC on the 1st (covers months without a 30th, e.g. Feb).
++    # 09:00 UTC on the 1st: report the calendar month that just ended.
 +    - cron: "0 9 1 * *"
 +  workflow_dispatch:
 +    inputs:
@@ -37,6 +35,10 @@ index 0000000..31b1edf
 +
 +      - name: Generate and deliver report
 +        env:
++          # Inputs are passed via env (never inlined into the shell) and
++          # validated before use, so a crafted dispatch value can't run code.
++          INPUT_START: ${{ github.event.inputs.start }}
++          INPUT_END: ${{ github.event.inputs.end }}
 +          ANTHROPIC_ADMIN_KEY: ${{ secrets.ANTHROPIC_ADMIN_KEY }}
 +          OPENAI_ADMIN_KEY: ${{ secrets.OPENAI_ADMIN_KEY }}
 +          GITHUB_TOKEN: ${{ secrets.GH_METRICS_TOKEN }}
@@ -53,9 +55,19 @@ index 0000000..31b1edf
 +          REPORT_SMS_TO: ${{ secrets.REPORT_SMS_TO }}
 +          REPORT_WHATSAPP_TO: ${{ secrets.REPORT_WHATSAPP_TO }}
 +        run: |
-+          python -m consumption_agent report \
-+            ${{ github.event.inputs.start && format('--start {0}', github.event.inputs.start) || '' }} \
-+            ${{ github.event.inputs.end && format('--end {0}', github.event.inputs.end) || '' }}
++          set -euo pipefail
++          date_re='^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
++
++          # Scheduled runs report the previous calendar month. Manual dispatch
++          # inputs override, but are validated as YYYY-MM-DD and passed as
++          # quoted argv — never interpolated into the shell.
++          if [ -n "${INPUT_START:-}" ] || [ -n "${INPUT_END:-}" ]; then
++            [[ "${INPUT_START:-}" =~ ${date_re} ]] || { echo "invalid start: ${INPUT_START:-}"; exit 1; }
++            [[ "${INPUT_END:-}"   =~ ${date_re} ]] || { echo "invalid end: ${INPUT_END:-}"; exit 1; }
++            python -m consumption_agent report --start "${INPUT_START}" --end "${INPUT_END}"
++          else
++            python -m consumption_agent report --last-month
++          fi
 +
 +      - name: Commit generated reports
 +        run: |
@@ -141,10 +153,10 @@ index 0000000..0e922a6
 +    cli()
 diff --git a/consumption_agent/api.py b/consumption_agent/api.py
 new file mode 100644
-index 0000000..202c308
+index 0000000..8078217
 --- /dev/null
 +++ b/consumption_agent/api.py
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,104 @@
 +"""FastAPI backend for the Consumption Agent dashboard.
 +
 +Exposes the same data the CLI report uses as JSON, and (when built) serves
@@ -183,6 +195,15 @@ index 0000000..202c308
 +    allow_methods=["*"],
 +    allow_headers=["*"],
 +)
++
++
++def safe_static_path(base: Path, path: str) -> Path | None:
++    """Resolve ``path`` under ``base``, or None if it escapes (path traversal)."""
++    base = base.resolve()
++    candidate = (base / path).resolve()
++    if candidate.is_file() and candidate.is_relative_to(base):
++        return candidate
++    return None
 +
 +
 +def _parse(value: str | None, fallback: date) -> date:
@@ -234,27 +255,27 @@ index 0000000..202c308
 +
 +    @app.get("/{path:path}")
 +    def _spa(path: str) -> FileResponse:
-+        # Serve real files; fall back to index.html for client-side routes.
-+        candidate = _FRONTEND_DIST / path
-+        if candidate.is_file():
++        # Serve real files, but never escape the dist directory (path traversal).
++        candidate = safe_static_path(_FRONTEND_DIST, path)
++        if candidate is not None:
 +            return FileResponse(candidate)
-+        return FileResponse(_FRONTEND_DIST / "index.html")
++        # Fall back to index.html for client-side routes.
++        return FileResponse(_FRONTEND_DIST.resolve() / "index.html")
 diff --git a/consumption_agent/cli.py b/consumption_agent/cli.py
 new file mode 100644
-index 0000000..e39e22d
+index 0000000..0d130f7
 --- /dev/null
 +++ b/consumption_agent/cli.py
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,142 @@
 +"""Command-line interface: report / discover / check."""
 +from __future__ import annotations
 +
-+import calendar
 +from datetime import date, datetime
 +from pathlib import Path
 +
 +import click
 +
-+from consumption_agent import REPORTING_EPOCH, __version__
++from consumption_agent import REPORTING_EPOCH, __version__, service
 +from consumption_agent.config import load_config, load_subscriptions, mask, env
 +from consumption_agent.delivery import deliver
 +from consumption_agent.discovery import discover as discover_tools
@@ -266,7 +287,12 @@ index 0000000..e39e22d
 +
 +
 +def _parse(d: str | None, fallback: date) -> date:
-+    return datetime.strptime(d, "%Y-%m-%d").date() if d else fallback
++    if not d:
++        return fallback
++    try:
++        return datetime.strptime(d, "%Y-%m-%d").date()
++    except ValueError:
++        raise click.BadParameter(f"{d!r} is not a valid date (use YYYY-MM-DD)")
 +
 +
 +def _clamp_epoch(d: date) -> date:
@@ -282,15 +308,20 @@ index 0000000..e39e22d
 +@cli.command()
 +@click.option("--start", default=None, help="YYYY-MM-DD (defaults to month start).")
 +@click.option("--end", default=None, help="YYYY-MM-DD (defaults to month end).")
++@click.option("--last-month", is_flag=True,
++              help="Report the previous calendar month (for scheduled runs).")
 +@click.option("--no-send", is_flag=True, help="Generate but do not deliver.")
-+def report(start, end, no_send):
++def report(start, end, last_month, no_send):
 +    """Generate (and deliver) a consumption report for a period."""
-+    today = date.today()
-+    month_start = today.replace(day=1)
-+    month_end = today.replace(day=calendar.monthrange(today.year, today.month)[1])
++    if last_month:
++        default_start, default_end = service.previous_month_window()
++    else:
++        default_start, default_end = service.default_window()
 +
-+    start_d = _clamp_epoch(_parse(start, month_start))
-+    end_d = _parse(end, month_end)
++    start_d = _clamp_epoch(_parse(start, default_start))
++    end_d = _parse(end, default_end)
++    if end_d < start_d:
++        raise click.BadParameter("end must be on or after start")
 +    click.echo(f"Reporting window: {start_d} → {end_d}")
 +
 +    config = load_config()
@@ -847,10 +878,10 @@ index 0000000..c522218
 +    return enabled
 diff --git a/consumption_agent/providers/anthropic.py b/consumption_agent/providers/anthropic.py
 new file mode 100644
-index 0000000..46cd396
+index 0000000..3e7d16f
 --- /dev/null
 +++ b/consumption_agent/providers/anthropic.py
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,101 @@
 +"""Anthropic (Claude) provider.
 +
 +Uses the Admin API usage & cost reports:
@@ -868,7 +899,7 @@ index 0000000..46cd396
 +
 +from consumption_agent.config import env
 +from consumption_agent.models import ProviderResult, UsageRecord
-+from consumption_agent.providers.base import Provider
++from consumption_agent.providers.base import Provider, distribute_costs, paginate
 +
 +_BASE = "https://api.anthropic.com/v1/organizations"
 +_API_VERSION = "2023-06-01"
@@ -908,35 +939,24 @@ index 0000000..46cd396
 +        }
 +        with httpx.Client(timeout=60) as client:
 +            url = f"{_BASE}/usage_report/messages"
-+            while url:
-+                resp = client.get(url, headers=self._headers(), params=params)
-+                resp.raise_for_status()
-+                payload = resp.json()
-+                for bucket in payload.get("data", []):
-+                    day = self._parse_day(bucket.get("starting_at"))
-+                    for item in bucket.get("results", []):
-+                        model = item.get("model") or "unknown"
-+                        key = (day, model)
-+                        rec = records.get(key)
-+                        if rec is None:
-+                            rec = UsageRecord(
-+                                provider=self.name,
-+                                tool=model,
-+                                description=f"Anthropic Claude model: {model}",
-+                                day=day,
-+                            )
-+                            records[key] = rec
-+                        rec.input_tokens += int(item.get("uncached_input_tokens", 0))
-+                        rec.input_tokens += int(item.get("cache_read_input_tokens", 0))
-+                        rec.input_tokens += int(
-+                            item.get("cache_creation_input_tokens", 0)
++            for bucket in paginate(client, url, params, self._headers()):
++                day = self._parse_day(bucket.get("starting_at"))
++                for item in bucket.get("results", []):
++                    model = item.get("model") or "unknown"
++                    key = (day, model)
++                    rec = records.get(key)
++                    if rec is None:
++                        rec = UsageRecord(
++                            provider=self.name,
++                            tool=model,
++                            description=f"Anthropic Claude model: {model}",
++                            day=day,
 +                        )
-+                        rec.output_tokens += int(item.get("output_tokens", 0))
-+                # Pagination
-+                if payload.get("has_more") and payload.get("next_page"):
-+                    params["page"] = payload["next_page"]
-+                else:
-+                    url = None
++                        records[key] = rec
++                    rec.input_tokens += int(item.get("uncached_input_tokens", 0))
++                    rec.input_tokens += int(item.get("cache_read_input_tokens", 0))
++                    rec.input_tokens += int(item.get("cache_creation_input_tokens", 0))
++                    rec.output_tokens += int(item.get("output_tokens", 0))
 +        return records
 +
 +    def _merge_costs(self, usage: dict, start: date, end: date) -> None:
@@ -950,29 +970,13 @@ index 0000000..46cd396
 +        cost_by_day: dict[date, float] = {}
 +        with httpx.Client(timeout=60) as client:
 +            url = f"{_BASE}/cost_report"
-+            while url:
-+                resp = client.get(url, headers=self._headers(), params=params)
-+                resp.raise_for_status()
-+                payload = resp.json()
-+                for bucket in payload.get("data", []):
-+                    day = self._parse_day(bucket.get("starting_at"))
-+                    for item in bucket.get("results", []):
-+                        amount = float(item.get("amount", 0.0))
-+                        cost_by_day[day] = cost_by_day.get(day, 0.0) + amount
-+                if payload.get("has_more") and payload.get("next_page"):
-+                    params["page"] = payload["next_page"]
-+                else:
-+                    url = None
++            for bucket in paginate(client, url, params, self._headers()):
++                day = self._parse_day(bucket.get("starting_at"))
++                for item in bucket.get("results", []):
++                    amount = float(item.get("amount", 0.0))
++                    cost_by_day[day] = cost_by_day.get(day, 0.0) + amount
 +
-+        # Distribute each day's total cost across that day's records by token share.
-+        for day, day_cost in cost_by_day.items():
-+            day_records = [r for (d, _), r in usage.items() if d == day]
-+            total = sum(r.total_tokens for r in day_records) or 1
-+            for r in day_records:
-+                share = r.total_tokens / total
-+                r.cost_usd = (r.cost_usd or 0.0) + day_cost * share
-+                r.billing.setdefault("currency", "USD")
-+                r.billing.setdefault("source", "anthropic_cost_report")
++        distribute_costs(self.name, usage, cost_by_day, "anthropic_cost_report")
 +
 +    @staticmethod
 +    def _parse_day(value: str | None) -> date:
@@ -981,17 +985,91 @@ index 0000000..46cd396
 +        return datetime.fromisoformat(value.replace("Z", "+00:00")).date()
 diff --git a/consumption_agent/providers/base.py b/consumption_agent/providers/base.py
 new file mode 100644
-index 0000000..47b817e
+index 0000000..504c307
 --- /dev/null
 +++ b/consumption_agent/providers/base.py
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,103 @@
 +"""Provider interface."""
 +from __future__ import annotations
 +
 +from abc import ABC, abstractmethod
 +from datetime import date
 +
-+from consumption_agent.models import ProviderResult
++import httpx
++
++from consumption_agent.models import ProviderResult, UsageRecord
++
++# Hard ceiling so a misbehaving API (has_more=true forever, or a repeated
++# next_page token) can't hang report generation.
++MAX_PAGES = 1000
++
++
++class PaginationError(RuntimeError):
++    """Raised when a usage/cost API fails to terminate pagination."""
++
++
++def paginate(client: httpx.Client, url: str, params: dict, headers: dict,
++             *, max_pages: int = MAX_PAGES):
++    """Yield each ``data`` bucket across pages, guarding against non-termination.
++
++    Stops when ``has_more``/``next_page`` is falsy. Raises PaginationError if a
++    page token repeats or the page count exceeds ``max_pages`` — the caller
++    catches it and surfaces ok=False.
++    """
++    seen: set = set()
++    page = None
++    count = 0
++    while True:
++        q = dict(params)
++        if page:
++            q["page"] = page
++        resp = client.get(url, headers=headers, params=q)
++        resp.raise_for_status()
++        payload = resp.json()
++        for bucket in payload.get("data", []):
++            yield bucket
++        count += 1
++        if not (payload.get("has_more") and payload.get("next_page")):
++            return
++        page = payload["next_page"]
++        if page in seen or count >= max_pages:
++            raise PaginationError(
++                f"pagination did not terminate (page={page!r}, pages={count})"
++            )
++        seen.add(page)
++
++
++def distribute_costs(provider: str, usage: dict, cost_by_day: dict, source: str) -> None:
++    """Attach each day's cost to that day's records, in place.
++
++    Cost is split across records by token share. When a day has cost but no
++    token-bearing records, the spend is kept as an explicit ``unallocated``
++    record so totals (derived from records) are never under-reported.
++    """
++    for day, day_cost in cost_by_day.items():
++        if not day_cost:
++            continue
++        day_records = [r for (d, _), r in usage.items() if d == day]
++        total_tokens = sum(r.total_tokens for r in day_records)
++        if day_records and total_tokens > 0:
++            for r in day_records:
++                share = r.total_tokens / total_tokens
++                r.cost_usd = (r.cost_usd or 0.0) + day_cost * share
++                r.billing.setdefault("currency", "USD")
++                r.billing.setdefault("source", source)
++        else:
++            key = (day, "__unallocated__")
++            rec = usage.get(key)
++            if rec is None:
++                rec = UsageRecord(
++                    provider=provider,
++                    tool="unallocated",
++                    description=f"{provider} cost with no matching token usage",
++                    day=day,
++                    billing={"currency": "USD", "source": source},
++                )
++                usage[key] = rec
++            rec.cost_usd = (rec.cost_usd or 0.0) + day_cost
 +
 +
 +class Provider(ABC):
@@ -1016,10 +1094,10 @@ index 0000000..47b817e
 +        """Fetch usage records for [start, end] inclusive."""
 diff --git a/consumption_agent/providers/openai.py b/consumption_agent/providers/openai.py
 new file mode 100644
-index 0000000..7a51221
+index 0000000..0cfc646
 --- /dev/null
 +++ b/consumption_agent/providers/openai.py
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,94 @@
 +"""OpenAI (Codex / GPT) provider.
 +
 +Uses the organization Usage + Costs API:
@@ -1037,7 +1115,7 @@ index 0000000..7a51221
 +
 +from consumption_agent.config import env
 +from consumption_agent.models import ProviderResult, UsageRecord
-+from consumption_agent.providers.base import Provider
++from consumption_agent.providers.base import Provider, distribute_costs, paginate
 +
 +_BASE = "https://api.openai.com/v1/organizations"
 +
@@ -1064,21 +1142,7 @@ index 0000000..7a51221
 +            return ProviderResult(self.name, ok=False, error=str(exc))
 +
 +    def _paginate(self, client: httpx.Client, path: str, params: dict):
-+        url = f"{_BASE}/{path}"
-+        page = None
-+        while True:
-+            q = dict(params)
-+            if page:
-+                q["page"] = page
-+            resp = client.get(url, headers=self._headers(), params=q)
-+            resp.raise_for_status()
-+            payload = resp.json()
-+            for bucket in payload.get("data", []):
-+                yield bucket
-+            if payload.get("has_more") and payload.get("next_page"):
-+                page = payload["next_page"]
-+            else:
-+                break
++        return paginate(client, f"{_BASE}/{path}", params, self._headers())
 +
 +    def _fetch_usage(self, start: date, end: date) -> dict[tuple, UsageRecord]:
 +        records: dict[tuple, UsageRecord] = {}
@@ -1127,20 +1191,13 @@ index 0000000..7a51221
 +                    amount = float((item.get("amount") or {}).get("value", 0.0))
 +                    cost_by_day[day] = cost_by_day.get(day, 0.0) + amount
 +
-+        for day, day_cost in cost_by_day.items():
-+            day_records = [r for (d, _), r in usage.items() if d == day]
-+            total = sum(r.total_tokens for r in day_records) or 1
-+            for r in day_records:
-+                share = r.total_tokens / total
-+                r.cost_usd = (r.cost_usd or 0.0) + day_cost * share
-+                r.billing.setdefault("currency", "USD")
-+                r.billing.setdefault("source", "openai_costs_api")
++        distribute_costs(self.name, usage, cost_by_day, "openai_costs_api")
 diff --git a/consumption_agent/report.py b/consumption_agent/report.py
 new file mode 100644
-index 0000000..c697d4d
+index 0000000..f2ee322
 --- /dev/null
 +++ b/consumption_agent/report.py
-@@ -0,0 +1,362 @@
+@@ -0,0 +1,372 @@
 +"""Aggregate provider results + discovery + subscriptions into reports.
 +
 +Produces two artifacts:
@@ -1383,6 +1440,16 @@ index 0000000..c697d4d
 +    return html.escape(str(s))
 +
 +
++# Known subscription statuses → CSS chip class. Anything else is rendered with
++# the neutral "no" class so hostile config can't inject markup via class attrs.
++_STATUS_CLASSES = {"active", "cancelled", "trial"}
++
++
++def _status_class(status: str) -> str:
++    s = (status or "").lower()
++    return s if s in _STATUS_CLASSES else "no"
++
++
 +def _bar_chart(rows) -> str:
 +    """Horizontal cost bars for the top tools by spend."""
 +    items = sorted(rows, key=lambda r: r[5], reverse=True)[:8]
@@ -1469,7 +1536,7 @@ index 0000000..c697d4d
 +                 "<th>Notes</th></tr></thead><tbody>")
 +        for s in subscriptions:
 +            cls = "cancelled-row" if not s.is_active else ""
-+            chip = s.status.lower()
++            chip = _status_class(s.status)
 +            p.append(f"<tr class='{cls}'><td><b>{_esc(s.name)}</b></td>"
 +                     f"<td><span class='chip {chip}'>{_esc(s.status)}</span></td>"
 +                     f"<td>{_esc(s.plan or '—')}</td>"
@@ -1505,10 +1572,10 @@ index 0000000..c697d4d
 +            f"</head><body><div class='wrap'><pre>{body}</pre></div></body></html>")
 diff --git a/consumption_agent/service.py b/consumption_agent/service.py
 new file mode 100644
-index 0000000..2d8ca4d
+index 0000000..0d3753c
 --- /dev/null
 +++ b/consumption_agent/service.py
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,83 @@
 +"""Orchestration shared by the CLI and the web API.
 +
 +Keeps the "run the providers, discover tools, assemble a report" logic in one
@@ -1517,7 +1584,7 @@ index 0000000..2d8ca4d
 +from __future__ import annotations
 +
 +import calendar
-+from datetime import date, datetime
++from datetime import date, datetime, timedelta
 +
 +from consumption_agent import REPORTING_EPOCH
 +from consumption_agent.config import load_config, load_subscriptions
@@ -1534,6 +1601,19 @@ index 0000000..2d8ca4d
 +    today = today or date.today()
 +    start = today.replace(day=1)
 +    end = today.replace(day=calendar.monthrange(today.year, today.month)[1])
++    return max(start, _EPOCH), end
++
++
++def previous_month_window(today: date | None = None) -> tuple[date, date]:
++    """The full calendar month *before* ``today`` (clamped to the epoch).
++
++    Used by the scheduled job so a run on the 1st reports the month that just
++    ended, regardless of how many days the months have.
++    """
++    today = today or date.today()
++    first_this = today.replace(day=1)
++    end = first_this - timedelta(days=1)        # last day of previous month
++    start = end.replace(day=1)                   # first day of previous month
 +    return max(start, _EPOCH), end
 +
 +
@@ -2708,6 +2788,140 @@ index 0000000..c39311d
 +def test_report_end_before_start(client):
 +    r = client.get("/api/report?start=2026-06-30&end=2026-06-01")
 +    assert r.status_code == 422
+diff --git a/tests/test_fixes.py b/tests/test_fixes.py
+new file mode 100644
+index 0000000..bdb4c99
+--- /dev/null
++++ b/tests/test_fixes.py
+@@ -0,0 +1,128 @@
++"""Regression tests for the adversarial-review fixes."""
++from __future__ import annotations
++
++from datetime import date
++from pathlib import Path
++
++import httpx
++import pytest
++
++from consumption_agent.api import safe_static_path
++from consumption_agent.models import UsageRecord
++from consumption_agent.providers.base import (
++    MAX_PAGES,
++    PaginationError,
++    distribute_costs,
++    paginate,
++)
++from consumption_agent.report import _status_class, build_html
++from consumption_agent.service import previous_month_window
++
++
++# --- P1-2: SPA path traversal -------------------------------------------- #
++def test_safe_static_path_allows_real_file(tmp_path: Path):
++    (tmp_path / "index.html").write_text("ok")
++    assert safe_static_path(tmp_path, "index.html") == (tmp_path / "index.html").resolve()
++
++
++def test_safe_static_path_blocks_traversal(tmp_path: Path):
++    base = tmp_path / "dist"
++    base.mkdir()
++    (tmp_path / "secret.env").write_text("SECRET=1")
++    assert safe_static_path(base, "../secret.env") is None
++    assert safe_static_path(base, "../../etc/passwd") is None
++    assert safe_static_path(base, "nope.js") is None
++
++
++# --- P2-6: status class injection ---------------------------------------- #
++def test_status_class_whitelist():
++    assert _status_class("active") == "active"
++    assert _status_class("ACTIVE") == "active"
++    assert _status_class("weird' onclick='alert(1)") == "no"
++
++
++def test_build_html_no_class_breakout():
++    from consumption_agent.models import Subscription
++
++    subs = [Subscription("Evil", "x' onclick='alert(1)", "Pro", 1.0, "2026-01-01")]
++    html = build_html(date(2026, 6, 1), date(2026, 6, 30), [], [], subs)
++    assert "onclick" not in html.split("Notes")[0]  # not injected via class attr
++    assert "class='chip no'" in html
++
++
++# --- P1-4: cost allocation / unallocated --------------------------------- #
++def test_distribute_costs_by_token_share():
++    day = date(2026, 6, 1)
++    usage = {
++        (day, "a"): UsageRecord("openai", "a", "", day, input_tokens=100, output_tokens=0),
++        (day, "b"): UsageRecord("openai", "b", "", day, input_tokens=300, output_tokens=0),
++    }
++    distribute_costs("openai", usage, {day: 8.0}, "openai_costs_api")
++    assert usage[(day, "a")].cost_usd == pytest.approx(2.0)
++    assert usage[(day, "b")].cost_usd == pytest.approx(6.0)
++
++
++def test_distribute_costs_keeps_unallocated_when_no_tokens():
++    day = date(2026, 6, 1)
++    usage: dict = {}  # cost with no token rows at all
++    distribute_costs("openai", usage, {day: 5.0}, "openai_costs_api")
++    total = sum(r.cost_usd or 0.0 for r in usage.values())
++    assert total == pytest.approx(5.0)  # spend not dropped
++    assert any(r.tool == "unallocated" for r in usage.values())
++
++
++def test_distribute_costs_zero_token_records_not_dropped():
++    day = date(2026, 6, 1)
++    usage = {(day, "x"): UsageRecord("openai", "x", "", day)}  # zero tokens
++    distribute_costs("openai", usage, {day: 3.0}, "openai_costs_api")
++    assert sum(r.cost_usd or 0.0 for r in usage.values()) == pytest.approx(3.0)
++
++
++# --- P2-5: pagination guard ---------------------------------------------- #
++def test_paginate_raises_on_repeated_page():
++    def handler(request):
++        # Always claims more, with the same next_page token → would loop forever.
++        return httpx.Response(200, json={"data": [{"n": 1}], "has_more": True,
++                                         "next_page": "SAME"})
++
++    client = httpx.Client(transport=httpx.MockTransport(handler))
++    with pytest.raises(PaginationError):
++        list(paginate(client, "http://x/usage", {}, {}, max_pages=MAX_PAGES))
++
++
++def test_paginate_terminates_normally():
++    pages = [
++        {"data": [{"n": 1}], "has_more": True, "next_page": "p2"},
++        {"data": [{"n": 2}], "has_more": False},
++    ]
++    state = {"i": 0}
++
++    def handler(request):
++        body = pages[state["i"]]
++        state["i"] += 1
++        return httpx.Response(200, json=body)
++
++    client = httpx.Client(transport=httpx.MockTransport(handler))
++    buckets = list(paginate(client, "http://x/usage", {}, {}))
++    assert [b["n"] for b in buckets] == [1, 2]
++
++
++# --- P1-3: previous-month window ----------------------------------------- #
++def test_previous_month_window_basic():
++    assert previous_month_window(date(2026, 8, 1)) == (date(2026, 7, 1), date(2026, 7, 31))
++    # 31-day month boundary: a run on Sep 1 covers all of August.
++    assert previous_month_window(date(2026, 9, 1)) == (date(2026, 8, 1), date(2026, 8, 31))
++    # February (post-epoch year, so the epoch clamp doesn't apply).
++    assert previous_month_window(date(2027, 3, 1)) == (date(2027, 2, 1), date(2027, 2, 28))
++
++
++# --- P1-1 (defense in depth): CLI rejects malformed dates ---------------- #
++def test_cli_rejects_bad_date():
++    from click.testing import CliRunner
++
++    from consumption_agent.cli import cli
++
++    result = CliRunner().invoke(cli, ["report", "--start", "$(whoami)", "--no-send"])
++    assert result.exit_code != 0
++    assert "not a valid date" in result.output
++
 diff --git a/tests/test_report.py b/tests/test_report.py
 new file mode 100644
 index 0000000..a95309a
