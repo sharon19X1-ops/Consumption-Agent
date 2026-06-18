@@ -66,7 +66,52 @@ python -m consumption_agent discover
 
 # 5. Verify connectivity to every configured provider
 python -m consumption_agent check
+
+# 6. Launch the interactive web dashboard (see below)
+python -m consumption_agent serve
 ```
+
+---
+
+## Web dashboard
+
+An interactive **React + FastAPI** dashboard renders the same data the CLI
+report uses: summary cards, a cost-by-tool chart, a sortable/filterable detail
+table, subscriptions, discovered tools, and connectivity alerts.
+
+**Architecture**
+
+```
+React SPA  ──fetch /api/report──▶  FastAPI (consumption_agent/api.py)
+(frontend/)                          └── service.py ── providers / discovery / report.build_data
+```
+
+- `consumption_agent/api.py` — JSON API (`/api/health`, `/api/providers`, `/api/report?start=&end=`)
+- `consumption_agent/service.py` — orchestration shared by the CLI and the API
+- `consumption_agent/report.py::build_data` — single source of truth for the numbers
+- `frontend/` — Vite + React app (no TypeScript, minimal deps)
+
+**Run in development** (two processes, hot reload):
+
+```bash
+# Terminal 1 — backend API on :8000
+python -m consumption_agent serve --reload
+
+# Terminal 2 — Vite dev server on :5173 (proxies /api to :8000)
+cd frontend && npm install && npm run dev
+```
+
+**Run in production** (single process — FastAPI serves the built SPA):
+
+```bash
+cd frontend && npm install && npm run build   # outputs frontend/dist/
+cd .. && python -m consumption_agent serve     # open http://127.0.0.1:8000
+```
+
+The dashboard calls the live provider APIs, so it shows real data only when the
+relevant keys are configured in `.env`; otherwise providers surface as
+connectivity alerts. `frontend/node_modules/` and `frontend/dist/` are
+git-ignored — build them as part of deploy.
 
 ---
 
@@ -107,13 +152,23 @@ the 1st that reports the *previous* month if it hasn't been reported yet.
 consumption-agent/
 ├── consumption_agent/
 │   ├── __main__.py        # CLI entrypoint
-│   ├── cli.py             # report / discover / check commands
+│   ├── cli.py             # report / discover / check / serve commands
 │   ├── config.py          # env + yaml config loading
 │   ├── models.py          # UsageRecord / ProviderResult dataclasses
-│   ├── report.py          # aggregation + Markdown/HTML rendering
+│   ├── report.py          # aggregation + JSON/Markdown/HTML rendering
+│   ├── service.py         # orchestration shared by CLI + web API
+│   ├── api.py             # FastAPI app (JSON API + serves the SPA)
 │   ├── discovery.py       # local AI-tool discovery scanner
 │   ├── providers/         # one module per provider
 │   └── delivery/          # email / sms / whatsapp channels
+├── frontend/              # React + Vite dashboard
+│   ├── index.html
+│   ├── package.json
+│   ├── vite.config.js
+│   └── src/
+│       ├── App.jsx
+│       ├── api.js
+│       └── components/    # SummaryCards, CostBarChart, DetailTable, …
 ├── config/config.example.yaml
 ├── .github/workflows/monthly-report.yml
 └── tests/

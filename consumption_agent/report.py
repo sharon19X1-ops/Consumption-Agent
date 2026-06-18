@@ -40,6 +40,92 @@ def _tool_rollup(results: list[ProviderResult]):
 
 
 # --------------------------------------------------------------------------- #
+# JSON (structured) — consumed by the web API / React dashboard
+# --------------------------------------------------------------------------- #
+def build_data(
+    start: date,
+    end: date,
+    results: list[ProviderResult],
+    discovered: list[DiscoveredTool],
+    subscriptions: list[Subscription] | None = None,
+) -> dict:
+    """Build a JSON-serializable snapshot shared by the API and the frontend.
+
+    This is the single source of truth for the numbers; build_html and
+    build_markdown render the same rollup for static/email output.
+    """
+    subscriptions = subscriptions or []
+    rows = _tool_rollup(results)
+
+    usage_tokens = sum(r.total_tokens for r in results if r.ok)
+    usage_cost = sum(r.total_cost_usd for r in results if r.ok)
+    sub_cost = sum(s.monthly_usd or 0.0 for s in subscriptions if s.is_active)
+
+    by_tool = [
+        {
+            "provider": prov,
+            "tool": tool,
+            "description": desc,
+            "input_tokens": din,
+            "output_tokens": dout,
+            "total_tokens": din + dout,
+            "cost_usd": round(cost, 4),
+            "billing": billing,
+        }
+        for prov, tool, desc, din, dout, cost, billing in rows
+    ]
+
+    return {
+        "window": {"start": start.isoformat(), "end": end.isoformat()},
+        "summary": {
+            "providers": [
+                {
+                    "provider": r.provider,
+                    "ok": r.ok,
+                    "total_tokens": r.total_tokens,
+                    "total_cost_usd": round(r.total_cost_usd, 4),
+                }
+                for r in results
+            ],
+            "usage_tokens": usage_tokens,
+            "usage_cost_usd": round(usage_cost, 2),
+            "subscriptions_monthly_usd": round(sub_cost, 2),
+            "grand_total_usd": round(usage_cost + sub_cost, 2),
+            "untracked_tools": sum(1 for t in discovered if not t.configured),
+        },
+        "alerts": [
+            {"provider": r.provider, "error": r.error} for r in results if not r.ok
+        ],
+        "cost_by_tool": sorted(
+            (
+                {"provider": t["provider"], "tool": t["tool"], "cost_usd": t["cost_usd"]}
+                for t in by_tool
+            ),
+            key=lambda x: x["cost_usd"],
+            reverse=True,
+        ),
+        "tools": by_tool,
+        "subscriptions": [
+            {
+                "name": s.name,
+                "status": s.status,
+                "plan": s.plan,
+                "monthly_usd": s.monthly_usd,
+                "started": s.started,
+                "cancelled_on": s.cancelled_on,
+                "notes": s.notes,
+                "is_active": s.is_active,
+            }
+            for s in subscriptions
+        ],
+        "discovered": [
+            {"name": t.name, "evidence": t.evidence, "configured": t.configured}
+            for t in discovered
+        ],
+    }
+
+
+# --------------------------------------------------------------------------- #
 # Markdown (plain text)
 # --------------------------------------------------------------------------- #
 def build_markdown(

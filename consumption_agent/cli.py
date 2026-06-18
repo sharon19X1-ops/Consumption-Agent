@@ -80,6 +80,20 @@ def report(start, end, no_send):
 
 
 @cli.command()
+@click.option("--host", default="127.0.0.1", help="Bind host.")
+@click.option("--port", default=8000, type=int, help="Bind port.")
+@click.option("--reload", is_flag=True, help="Auto-reload on code changes (dev).")
+def serve(host, port, reload):
+    """Run the web dashboard (FastAPI + React) on http://host:port."""
+    try:
+        import uvicorn
+    except ImportError:
+        raise SystemExit("uvicorn not installed. Run: pip install 'fastapi' 'uvicorn[standard]'")
+    click.echo(f"Serving dashboard on http://{host}:{port}")
+    uvicorn.run("consumption_agent.api:app", host=host, port=port, reload=reload)
+
+
+@cli.command()
 def discover():
     """Scan locally for AI tools you may not be tracking yet."""
     config = load_config()
