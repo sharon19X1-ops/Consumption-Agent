@@ -34,7 +34,7 @@ report + monthly delivery + interactive web dashboard.
 | P3 | SPA fallback masked unknown `/api/*` as 200 HTML | Dedicated `/api/{path:path}` 404 before SPA fallback | `test_api_unknown_path_404s` |
 | P3 | Partial dispatch input failed validation | Workflow builds args conditionally (start-only/end-only allowed) | `test_cli_accepts_start_only` |
 
-Full suite: **24 tests passing** (`pip install -r requirements.txt && python -m pytest -q`).
+Full suite: **22 tests passing** (`pip install -r requirements.txt && python -m pytest -q`).
 
 ---
 
