@@ -126,3 +126,36 @@ def test_cli_rejects_bad_date():
     assert result.exit_code != 0
     assert "not a valid date" in result.output
 
+
+# --- Round 3 P3: unknown /api/* paths 404 (not SPA fallback) ------------- #
+def test_api_unknown_path_404s():
+    from fastapi.testclient import TestClient
+
+    from consumption_agent import api as api_module
+
+    client = TestClient(api_module.app)
+    # Must 404 (never fall through to the SPA index.html with a 200).
+    r = client.get("/api/typo")
+    assert r.status_code == 404
+    assert "<div id" not in r.text
+    assert client.get("/api/health").status_code == 200
+
+    # When the SPA is built, a non-API route still serves the shell.
+    if api_module._FRONTEND_DIST.exists():  # noqa: SLF001
+        spa = client.get("/dashboard")
+        assert spa.status_code == 200 and "root" in spa.text
+
+
+# --- Round 3 P3: a single dispatch input is allowed --------------------- #
+def test_cli_accepts_start_only(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+
+    import consumption_agent.cli as cli_module
+
+    monkeypatch.setattr(cli_module, "_REPORTS_DIR", tmp_path)
+    result = CliRunner().invoke(
+        cli_module.cli, ["report", "--start", "2026-06-05", "--no-send"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "Reporting window: 2026-06-05" in result.output
+

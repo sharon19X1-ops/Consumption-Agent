@@ -94,6 +94,12 @@ if _FRONTEND_DIST.exists():
     def _index() -> FileResponse:
         return FileResponse(_FRONTEND_DIST / "index.html")
 
+    @app.get("/api/{path:path}")
+    def _api_not_found(path: str):
+        # Unknown API paths must 404, not fall through to the SPA fallback
+        # below (which would return index.html with a 200).
+        raise HTTPException(status_code=404, detail="Not found")
+
     @app.get("/{path:path}")
     def _spa(path: str) -> FileResponse:
         # Serve real files, but never escape the dist directory (path traversal).

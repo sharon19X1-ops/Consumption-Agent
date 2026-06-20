@@ -12,7 +12,13 @@ function monthDefaults() {
   const now = new Date();
   const start = new Date(now.getFullYear(), now.getMonth(), 1);
   const end = new Date(now.getFullYear(), now.getMonth() + 1, 0);
-  const iso = (d) => d.toISOString().slice(0, 10);
+  // Format from local date parts — toISOString() would shift the date in
+  // positive-UTC timezones (e.g. Asia/Jerusalem) and pick the wrong month.
+  const iso = (d) => {
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${d.getFullYear()}-${m}-${day}`;
+  };
   return { start: iso(start), end: iso(end) };
 }
 

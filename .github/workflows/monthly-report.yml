@@ -53,14 +53,22 @@ jobs:
           date_re='^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
 
           # Scheduled runs report the previous calendar month. Manual dispatch
-          # inputs override, but are validated as YYYY-MM-DD and passed as
-          # quoted argv — never interpolated into the shell.
-          if [ -n "${INPUT_START:-}" ] || [ -n "${INPUT_END:-}" ]; then
-            [[ "${INPUT_START:-}" =~ ${date_re} ]] || { echo "invalid start: ${INPUT_START:-}"; exit 1; }
-            [[ "${INPUT_END:-}"   =~ ${date_re} ]] || { echo "invalid end: ${INPUT_END:-}"; exit 1; }
-            python -m consumption_agent report --start "${INPUT_START}" --end "${INPUT_END}"
-          else
+          # inputs override; each is validated as YYYY-MM-DD (only when given)
+          # and passed as quoted argv — never interpolated into the shell.
+          # Either input may be supplied alone; the CLI defaults the other side.
+          args=()
+          if [ -n "${INPUT_START:-}" ]; then
+            [[ "${INPUT_START}" =~ ${date_re} ]] || { echo "invalid start: ${INPUT_START}"; exit 1; }
+            args+=(--start "${INPUT_START}")
+          fi
+          if [ -n "${INPUT_END:-}" ]; then
+            [[ "${INPUT_END}" =~ ${date_re} ]] || { echo "invalid end: ${INPUT_END}"; exit 1; }
+            args+=(--end "${INPUT_END}")
+          fi
+          if [ ${#args[@]} -eq 0 ]; then
             python -m consumption_agent report --last-month
+          else
+            python -m consumption_agent report "${args[@]}"
           fi
 
       - name: Commit generated reports
