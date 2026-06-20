@@ -3,11 +3,11 @@
 **Project:** Consumption Agent — tracks AI tool token consumption & cost; CLI
 report + monthly delivery + interactive web dashboard.
 **Branch under review:** `claude/admiring-volta-x0dpad`
-**Source snapshot in `full-source.patch`:** `267b524` (regenerated after fixes)
+**Source snapshot in `full-source.patch`:** `8887d1c` (regenerated after round-3 fixes)
 **Reviewer:** Codex (adversarial)
 
-> **Round 2 status — all prior findings fixed** (commit `267b524`). See
-> "Findings resolved" below. The patch and this manifest now share the same SHA.
+> **Round 3 status — all findings to date fixed** (latest `8887d1c`). See
+> "Findings resolved" below. The patch and this manifest share the same SHA.
 
 > Goal: try to break this. Find correctness bugs, security holes, injection,
 > path traversal, unhandled errors, money-math mistakes, and unsafe handling of
@@ -26,7 +26,15 @@ report + monthly delivery + interactive web dashboard.
 | P2 | Unbounded pagination could hang | shared `paginate()` with repeated-page + `MAX_PAGES` guard → `ok=False` | `test_paginate_*` |
 | P2 | Unescaped status in HTML `class` attr | `_status_class()` whitelist (`active/cancelled/trial`, else `no`) | `test_status_class_whitelist`, `test_build_html_no_class_breakout` |
 
-Full suite: **20 tests passing** (`pip install -r requirements.txt && python -m pytest -q`).
+### Round 3 (fixed in `8887d1c`)
+
+| ID | Finding | Fix | Test |
+|----|---------|-----|------|
+| P2 | `App.jsx` UTC date shift in month defaults | Format from local date parts (no `toISOString`) | (code-review; no JS runner) |
+| P3 | SPA fallback masked unknown `/api/*` as 200 HTML | Dedicated `/api/{path:path}` 404 before SPA fallback | `test_api_unknown_path_404s` |
+| P3 | Partial dispatch input failed validation | Workflow builds args conditionally (start-only/end-only allowed) | `test_cli_accepts_start_only` |
+
+Full suite: **24 tests passing** (`pip install -r requirements.txt && python -m pytest -q`).
 
 ---
 

@@ -1,9 +1,9 @@
 diff --git a/.github/workflows/monthly-report.yml b/.github/workflows/monthly-report.yml
 new file mode 100644
-index 0000000..e1ee8be
+index 0000000..5159be9
 --- /dev/null
 +++ b/.github/workflows/monthly-report.yml
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,80 @@
 +name: Monthly Consumption Report
 +
 +on:
@@ -59,14 +59,22 @@ index 0000000..e1ee8be
 +          date_re='^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
 +
 +          # Scheduled runs report the previous calendar month. Manual dispatch
-+          # inputs override, but are validated as YYYY-MM-DD and passed as
-+          # quoted argv — never interpolated into the shell.
-+          if [ -n "${INPUT_START:-}" ] || [ -n "${INPUT_END:-}" ]; then
-+            [[ "${INPUT_START:-}" =~ ${date_re} ]] || { echo "invalid start: ${INPUT_START:-}"; exit 1; }
-+            [[ "${INPUT_END:-}"   =~ ${date_re} ]] || { echo "invalid end: ${INPUT_END:-}"; exit 1; }
-+            python -m consumption_agent report --start "${INPUT_START}" --end "${INPUT_END}"
-+          else
++          # inputs override; each is validated as YYYY-MM-DD (only when given)
++          # and passed as quoted argv — never interpolated into the shell.
++          # Either input may be supplied alone; the CLI defaults the other side.
++          args=()
++          if [ -n "${INPUT_START:-}" ]; then
++            [[ "${INPUT_START}" =~ ${date_re} ]] || { echo "invalid start: ${INPUT_START}"; exit 1; }
++            args+=(--start "${INPUT_START}")
++          fi
++          if [ -n "${INPUT_END:-}" ]; then
++            [[ "${INPUT_END}" =~ ${date_re} ]] || { echo "invalid end: ${INPUT_END}"; exit 1; }
++            args+=(--end "${INPUT_END}")
++          fi
++          if [ ${#args[@]} -eq 0 ]; then
 +            python -m consumption_agent report --last-month
++          else
++            python -m consumption_agent report "${args[@]}"
 +          fi
 +
 +      - name: Commit generated reports
@@ -153,10 +161,10 @@ index 0000000..0e922a6
 +    cli()
 diff --git a/consumption_agent/api.py b/consumption_agent/api.py
 new file mode 100644
-index 0000000..8078217
+index 0000000..f22408f
 --- /dev/null
 +++ b/consumption_agent/api.py
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,110 @@
 +"""FastAPI backend for the Consumption Agent dashboard.
 +
 +Exposes the same data the CLI report uses as JSON, and (when built) serves
@@ -252,6 +260,12 @@ index 0000000..8078217
 +    @app.get("/")
 +    def _index() -> FileResponse:
 +        return FileResponse(_FRONTEND_DIST / "index.html")
++
++    @app.get("/api/{path:path}")
++    def _api_not_found(path: str):
++        # Unknown API paths must 404, not fall through to the SPA fallback
++        # below (which would return index.html with a 200).
++        raise HTTPException(status_code=404, detail="Not found")
 +
 +    @app.get("/{path:path}")
 +    def _spa(path: str) -> FileResponse:
@@ -1705,10 +1719,10 @@ index 0000000..4af419e
 +}
 diff --git a/frontend/src/App.jsx b/frontend/src/App.jsx
 new file mode 100644
-index 0000000..34e2c02
+index 0000000..b5204d0
 --- /dev/null
 +++ b/frontend/src/App.jsx
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,106 @@
 +import { useCallback, useEffect, useState } from "react";
 +import { fetchReport, fetchProviders } from "./api.js";
 +import Controls from "./components/Controls.jsx";
@@ -1723,7 +1737,13 @@ index 0000000..34e2c02
 +  const now = new Date();
 +  const start = new Date(now.getFullYear(), now.getMonth(), 1);
 +  const end = new Date(now.getFullYear(), now.getMonth() + 1, 0);
-+  const iso = (d) => d.toISOString().slice(0, 10);
++  // Format from local date parts — toISOString() would shift the date in
++  // positive-UTC timezones (e.g. Asia/Jerusalem) and pick the wrong month.
++  const iso = (d) => {
++    const m = String(d.getMonth() + 1).padStart(2, "0");
++    const day = String(d.getDate()).padStart(2, "0");
++    return `${d.getFullYear()}-${m}-${day}`;
++  };
 +  return { start: iso(start), end: iso(end) };
 +}
 +
@@ -2790,10 +2810,10 @@ index 0000000..c39311d
 +    assert r.status_code == 422
 diff --git a/tests/test_fixes.py b/tests/test_fixes.py
 new file mode 100644
-index 0000000..bdb4c99
+index 0000000..5389705
 --- /dev/null
 +++ b/tests/test_fixes.py
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,161 @@
 +"""Regression tests for the adversarial-review fixes."""
 +from __future__ import annotations
 +
@@ -2921,6 +2941,39 @@ index 0000000..bdb4c99
 +    result = CliRunner().invoke(cli, ["report", "--start", "$(whoami)", "--no-send"])
 +    assert result.exit_code != 0
 +    assert "not a valid date" in result.output
++
++
++# --- Round 3 P3: unknown /api/* paths 404 (not SPA fallback) ------------- #
++def test_api_unknown_path_404s():
++    from fastapi.testclient import TestClient
++
++    from consumption_agent import api as api_module
++
++    client = TestClient(api_module.app)
++    # Must 404 (never fall through to the SPA index.html with a 200).
++    r = client.get("/api/typo")
++    assert r.status_code == 404
++    assert "<div id" not in r.text
++    assert client.get("/api/health").status_code == 200
++
++    # When the SPA is built, a non-API route still serves the shell.
++    if api_module._FRONTEND_DIST.exists():  # noqa: SLF001
++        spa = client.get("/dashboard")
++        assert spa.status_code == 200 and "root" in spa.text
++
++
++# --- Round 3 P3: a single dispatch input is allowed --------------------- #
++def test_cli_accepts_start_only(tmp_path, monkeypatch):
++    from click.testing import CliRunner
++
++    import consumption_agent.cli as cli_module
++
++    monkeypatch.setattr(cli_module, "_REPORTS_DIR", tmp_path)
++    result = CliRunner().invoke(
++        cli_module.cli, ["report", "--start", "2026-06-05", "--no-send"]
++    )
++    assert result.exit_code == 0, result.output
++    assert "Reporting window: 2026-06-05" in result.output
 +
 diff --git a/tests/test_report.py b/tests/test_report.py
 new file mode 100644
