@@ -1,0 +1,3050 @@
+diff --git a/.github/workflows/monthly-report.yml b/.github/workflows/monthly-report.yml
+new file mode 100644
+index 0000000..5159be9
+--- /dev/null
++++ b/.github/workflows/monthly-report.yml
+@@ -0,0 +1,80 @@
++name: Monthly Consumption Report
++
++on:
++  schedule:
++    # 09:00 UTC on the 1st: report the calendar month that just ended.
++    - cron: "0 9 1 * *"
++  workflow_dispatch:
++    inputs:
++      start:
++        description: "Start date YYYY-MM-DD (optional)"
++        required: false
++      end:
++        description: "End date YYYY-MM-DD (optional)"
++        required: false
++
++jobs:
++  report:
++    runs-on: ubuntu-latest
++    permissions:
++      contents: write   # to commit generated reports back
++    steps:
++      - uses: actions/checkout@v4
++
++      - uses: actions/setup-python@v5
++        with:
++          python-version: "3.12"
++
++      - run: pip install -r requirements.txt
++
++      - name: Generate and deliver report
++        env:
++          # Inputs are passed via env (never inlined into the shell) and
++          # validated before use, so a crafted dispatch value can't run code.
++          INPUT_START: ${{ github.event.inputs.start }}
++          INPUT_END: ${{ github.event.inputs.end }}
++          ANTHROPIC_ADMIN_KEY: ${{ secrets.ANTHROPIC_ADMIN_KEY }}
++          OPENAI_ADMIN_KEY: ${{ secrets.OPENAI_ADMIN_KEY }}
++          GITHUB_TOKEN: ${{ secrets.GH_METRICS_TOKEN }}
++          REPORT_EMAIL_TO: ${{ secrets.REPORT_EMAIL_TO }}
++          REPORT_EMAIL_FROM: ${{ secrets.REPORT_EMAIL_FROM }}
++          SENDGRID_API_KEY: ${{ secrets.SENDGRID_API_KEY }}
++          SMTP_HOST: ${{ secrets.SMTP_HOST }}
++          SMTP_PORT: ${{ secrets.SMTP_PORT }}
++          SMTP_USER: ${{ secrets.SMTP_USER }}
++          SMTP_PASS: ${{ secrets.SMTP_PASS }}
++          TWILIO_ACCOUNT_SID: ${{ secrets.TWILIO_ACCOUNT_SID }}
++          TWILIO_AUTH_TOKEN: ${{ secrets.TWILIO_AUTH_TOKEN }}
++          TWILIO_FROM: ${{ secrets.TWILIO_FROM }}
++          REPORT_SMS_TO: ${{ secrets.REPORT_SMS_TO }}
++          REPORT_WHATSAPP_TO: ${{ secrets.REPORT_WHATSAPP_TO }}
++        run: |
++          set -euo pipefail
++          date_re='^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
++
++          # Scheduled runs report the previous calendar month. Manual dispatch
++          # inputs override; each is validated as YYYY-MM-DD (only when given)
++          # and passed as quoted argv — never interpolated into the shell.
++          # Either input may be supplied alone; the CLI defaults the other side.
++          args=()
++          if [ -n "${INPUT_START:-}" ]; then
++            [[ "${INPUT_START}" =~ ${date_re} ]] || { echo "invalid start: ${INPUT_START}"; exit 1; }
++            args+=(--start "${INPUT_START}")
++          fi
++          if [ -n "${INPUT_END:-}" ]; then
++            [[ "${INPUT_END}" =~ ${date_re} ]] || { echo "invalid end: ${INPUT_END}"; exit 1; }
++            args+=(--end "${INPUT_END}")
++          fi
++          if [ ${#args[@]} -eq 0 ]; then
++            python -m consumption_agent report --last-month
++          else
++            python -m consumption_agent report "${args[@]}"
++          fi
++
++      - name: Commit generated reports
++        run: |
++          git config user.name "consumption-agent[bot]"
++          git config user.email "consumption-agent@users.noreply.github.com"
++          git add reports/*.md reports/*.html || true
++          git commit -m "chore: monthly consumption report $(date -u +%Y-%m)" || echo "nothing to commit"
++          git push || echo "nothing to push"
+diff --git a/config/config.example.yaml b/config/config.example.yaml
+new file mode 100644
+index 0000000..de3130e
+--- /dev/null
++++ b/config/config.example.yaml
+@@ -0,0 +1,47 @@
++# Consumption Agent configuration.
++# Secrets live in .env (not here). This file is for non-secret tuning.
++
++# Earliest date to ever report on. Runs are clamped to this.
++reporting_epoch: "2026-06-01"
++
++providers:
++  anthropic:
++    enabled: true
++  openai:
++    enabled: true
++
++delivery:
++  # Channels auto-enable when their credentials exist in .env.
++  prefer: ["email", "whatsapp", "sms"]
++
++report:
++  # Where to drop generated artifacts (also committed by the GH Action).
++  output_dir: "reports"
++
++# Declared subscriptions — for tools whose billing has no usable API, and to
++# keep a record of CANCELLED tools so the report shows the full picture.
++# status: active | cancelled | trial
++subscriptions:
++  - name: "Claude Pro / Anthropic API"
++    status: active
++    plan: "API + Pro"
++    monthly_usd: 20.0
++    started: "2026-03-01"
++  - name: "ChatGPT Plus / OpenAI API"
++    status: active
++    plan: "Plus + API"
++    monthly_usd: 20.0
++    started: "2026-02-15"
++  - name: "Genspark"
++    status: active
++    plan: "Plus"
++    monthly_usd: 24.99
++    started: "2026-05-10"
++    notes: "AI agent / super-agent. No usage API — tracked as subscription."
++  - name: "Cursor"
++    status: cancelled
++    plan: "Pro"
++    monthly_usd: 20.0
++    started: "2026-01-05"
++    cancelled_on: "2026-05-20"
++    notes: "Switched to Claude Code; kept here for cost history."
+diff --git a/consumption_agent/__init__.py b/consumption_agent/__init__.py
+new file mode 100644
+index 0000000..866e10e
+--- /dev/null
++++ b/consumption_agent/__init__.py
+@@ -0,0 +1,6 @@
++"""Consumption Agent — track AI tool token consumption and cost."""
++
++__version__ = "0.1.0"
++
++# Earliest date the agent will ever report on.
++REPORTING_EPOCH = "2026-06-01"
+diff --git a/consumption_agent/__main__.py b/consumption_agent/__main__.py
+new file mode 100644
+index 0000000..0e922a6
+--- /dev/null
++++ b/consumption_agent/__main__.py
+@@ -0,0 +1,4 @@
++from consumption_agent.cli import cli
++
++if __name__ == "__main__":
++    cli()
+diff --git a/consumption_agent/api.py b/consumption_agent/api.py
+new file mode 100644
+index 0000000..f22408f
+--- /dev/null
++++ b/consumption_agent/api.py
+@@ -0,0 +1,110 @@
++"""FastAPI backend for the Consumption Agent dashboard.
++
++Exposes the same data the CLI report uses as JSON, and (when built) serves
++the React single-page app from ``frontend/dist``.
++
++Run locally:
++    uvicorn consumption_agent.api:app --reload
++or via the CLI:
++    consumption-agent serve
++"""
++from __future__ import annotations
++
++from datetime import date, datetime
++from pathlib import Path
++
++from fastapi import FastAPI, HTTPException, Query
++from fastapi.middleware.cors import CORSMiddleware
++from fastapi.responses import FileResponse
++from fastapi.staticfiles import StaticFiles
++
++from consumption_agent import __version__
++from consumption_agent import service
++
++_FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
++
++app = FastAPI(
++    title="Consumption Agent API",
++    version=__version__,
++    description="Track AI tool token consumption and cost.",
++)
++
++# In dev the Vite server (port 5173) talks to this API on another port.
++app.add_middleware(
++    CORSMiddleware,
++    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
++    allow_methods=["*"],
++    allow_headers=["*"],
++)
++
++
++def safe_static_path(base: Path, path: str) -> Path | None:
++    """Resolve ``path`` under ``base``, or None if it escapes (path traversal)."""
++    base = base.resolve()
++    candidate = (base / path).resolve()
++    if candidate.is_file() and candidate.is_relative_to(base):
++        return candidate
++    return None
++
++
++def _parse(value: str | None, fallback: date) -> date:
++    if not value:
++        return fallback
++    try:
++        return datetime.strptime(value, "%Y-%m-%d").date()
++    except ValueError:
++        raise HTTPException(status_code=422, detail=f"Invalid date: {value!r} (use YYYY-MM-DD)")
++
++
++@app.get("/api/health")
++def health() -> dict:
++    return {"status": "ok", "version": __version__}
++
++
++@app.get("/api/providers")
++def providers() -> dict:
++    return {"providers": service.provider_status()}
++
++
++@app.get("/api/report")
++def report(
++    start: str | None = Query(None, description="YYYY-MM-DD"),
++    end: str | None = Query(None, description="YYYY-MM-DD"),
++) -> dict:
++    """Run every configured provider for the window and return a JSON snapshot."""
++    default_start, default_end = service.default_window()
++    start_d = service.clamp_epoch(_parse(start, default_start))
++    end_d = _parse(end, default_end)
++    if end_d < start_d:
++        raise HTTPException(status_code=422, detail="end must be on or after start")
++    return service.run_report(start_d, end_d)
++
++
++# --------------------------------------------------------------------------- #
++# Serve the built frontend (if present). API routes above take precedence.
++# --------------------------------------------------------------------------- #
++if _FRONTEND_DIST.exists():
++    app.mount(
++        "/assets",
++        StaticFiles(directory=_FRONTEND_DIST / "assets"),
++        name="assets",
++    )
++
++    @app.get("/")
++    def _index() -> FileResponse:
++        return FileResponse(_FRONTEND_DIST / "index.html")
++
++    @app.get("/api/{path:path}")
++    def _api_not_found(path: str):
++        # Unknown API paths must 404, not fall through to the SPA fallback
++        # below (which would return index.html with a 200).
++        raise HTTPException(status_code=404, detail="Not found")
++
++    @app.get("/{path:path}")
++    def _spa(path: str) -> FileResponse:
++        # Serve real files, but never escape the dist directory (path traversal).
++        candidate = safe_static_path(_FRONTEND_DIST, path)
++        if candidate is not None:
++            return FileResponse(candidate)
++        # Fall back to index.html for client-side routes.
++        return FileResponse(_FRONTEND_DIST.resolve() / "index.html")
+diff --git a/consumption_agent/cli.py b/consumption_agent/cli.py
+new file mode 100644
+index 0000000..0d130f7
+--- /dev/null
++++ b/consumption_agent/cli.py
+@@ -0,0 +1,142 @@
++"""Command-line interface: report / discover / check."""
++from __future__ import annotations
++
++from datetime import date, datetime
++from pathlib import Path
++
++import click
++
++from consumption_agent import REPORTING_EPOCH, __version__, service
++from consumption_agent.config import load_config, load_subscriptions, mask, env
++from consumption_agent.delivery import deliver
++from consumption_agent.discovery import discover as discover_tools
++from consumption_agent.providers import ALL_PROVIDERS, build_enabled
++from consumption_agent.report import build_html, build_markdown
++
++_EPOCH = datetime.strptime(REPORTING_EPOCH, "%Y-%m-%d").date()
++_REPORTS_DIR = Path(__file__).resolve().parent.parent / "reports"
++
++
++def _parse(d: str | None, fallback: date) -> date:
++    if not d:
++        return fallback
++    try:
++        return datetime.strptime(d, "%Y-%m-%d").date()
++    except ValueError:
++        raise click.BadParameter(f"{d!r} is not a valid date (use YYYY-MM-DD)")
++
++
++def _clamp_epoch(d: date) -> date:
++    return max(d, _EPOCH)
++
++
++@click.group()
++@click.version_option(__version__)
++def cli():
++    """Track AI tool token consumption and cost."""
++
++
++@cli.command()
++@click.option("--start", default=None, help="YYYY-MM-DD (defaults to month start).")
++@click.option("--end", default=None, help="YYYY-MM-DD (defaults to month end).")
++@click.option("--last-month", is_flag=True,
++              help="Report the previous calendar month (for scheduled runs).")
++@click.option("--no-send", is_flag=True, help="Generate but do not deliver.")
++def report(start, end, last_month, no_send):
++    """Generate (and deliver) a consumption report for a period."""
++    if last_month:
++        default_start, default_end = service.previous_month_window()
++    else:
++        default_start, default_end = service.default_window()
++
++    start_d = _clamp_epoch(_parse(start, default_start))
++    end_d = _parse(end, default_end)
++    if end_d < start_d:
++        raise click.BadParameter("end must be on or after start")
++    click.echo(f"Reporting window: {start_d} → {end_d}")
++
++    config = load_config()
++    providers = build_enabled(config)
++    if not providers:
++        click.echo("No providers configured. Set provider API keys in .env.")
++
++    results = []
++    for p in providers:
++        click.echo(f"  fetching {p.name}…")
++        res = p.fetch(start_d, end_d)
++        if not res.ok:
++            click.echo(f"    ⚠️ connectivity alert: {res.error}")
++        results.append(res)
++
++    configured = {p.name for p in providers}
++    discovered = discover_tools(configured)
++    subscriptions = load_subscriptions(config)
++
++    md = build_markdown(start_d, end_d, results, discovered, subscriptions)
++    html = build_html(start_d, end_d, results, discovered, subscriptions)
++
++    _REPORTS_DIR.mkdir(exist_ok=True)
++    stamp = f"{start_d}_{end_d}"
++    (_REPORTS_DIR / f"report_{stamp}.md").write_text(md)
++    (_REPORTS_DIR / f"report_{stamp}.html").write_text(html)
++    click.echo(f"Saved reports/report_{stamp}.md")
++
++    if no_send:
++        return
++    subject = f"AI Consumption Report {start_d} → {end_d}"
++    for line in deliver(subject, md, html):
++        click.echo(f"  {line}")
++
++
++@cli.command()
++@click.option("--host", default="127.0.0.1", help="Bind host.")
++@click.option("--port", default=8000, type=int, help="Bind port.")
++@click.option("--reload", is_flag=True, help="Auto-reload on code changes (dev).")
++def serve(host, port, reload):
++    """Run the web dashboard (FastAPI + React) on http://host:port."""
++    try:
++        import uvicorn
++    except ImportError:
++        raise SystemExit("uvicorn not installed. Run: pip install 'fastapi' 'uvicorn[standard]'")
++    click.echo(f"Serving dashboard on http://{host}:{port}")
++    uvicorn.run("consumption_agent.api:app", host=host, port=port, reload=reload)
++
++
++@cli.command()
++def discover():
++    """Scan locally for AI tools you may not be tracking yet."""
++    config = load_config()
++    configured = {p.name for p in build_enabled(config)}
++    tools = discover_tools(configured)
++    if not tools:
++        click.echo("No AI tools detected in this environment.")
++        return
++    for t in tools:
++        mark = "tracked" if t.configured else "NOT tracked"
++        click.echo(f"  [{mark}] {t.name}  ({t.evidence})")
++
++
++@cli.command()
++def check():
++    """Verify connectivity + credentials for every provider."""
++    config = load_config()
++    any_issue = False
++    for name, cls in ALL_PROVIDERS.items():
++        p = cls(config)
++        if not p.is_configured():
++            click.echo(f"  {name}: ⚠️ no credentials (skipped)")
++            any_issue = True
++            continue
++        res = p.fetch(_EPOCH, _EPOCH)
++        if res.ok:
++            click.echo(f"  {name}: ✅ connected")
++        else:
++            click.echo(f"  {name}: ❌ {res.error}")
++            any_issue = True
++
++    # Surface delivery readiness too.
++    click.echo("Delivery:")
++    click.echo(f"  email -> {env('REPORT_EMAIL_TO') or '<not set>'}")
++    click.echo(f"  twilio sid -> {mask(env('TWILIO_ACCOUNT_SID'))}")
++
++    raise SystemExit(1 if any_issue else 0)
+diff --git a/consumption_agent/config.py b/consumption_agent/config.py
+new file mode 100644
+index 0000000..656edf2
+--- /dev/null
++++ b/consumption_agent/config.py
+@@ -0,0 +1,59 @@
++"""Configuration: merge environment variables with optional YAML config."""
++from __future__ import annotations
++
++import os
++from pathlib import Path
++
++import yaml
++from dotenv import load_dotenv
++
++_REPO_ROOT = Path(__file__).resolve().parent.parent
++
++
++def load_config() -> dict:
++    """Load .env then config/config.yaml. Env vars win for secrets."""
++    load_dotenv(_REPO_ROOT / ".env")
++
++    cfg_path = _REPO_ROOT / "config" / "config.yaml"
++    config: dict = {}
++    if cfg_path.exists():
++        config = yaml.safe_load(cfg_path.read_text()) or {}
++
++    config.setdefault("providers", {})
++    config.setdefault("delivery", {})
++    config.setdefault("subscriptions", [])
++    return config
++
++
++def load_subscriptions(config: dict) -> list:
++    """Build Subscription objects from config (active + cancelled)."""
++    from consumption_agent.models import Subscription
++
++    subs = []
++    for raw in config.get("subscriptions", []) or []:
++        subs.append(
++            Subscription(
++                name=raw.get("name", "unknown"),
++                status=raw.get("status", "active"),
++                plan=raw.get("plan", ""),
++                monthly_usd=raw.get("monthly_usd"),
++                started=raw.get("started", ""),
++                cancelled_on=raw.get("cancelled_on", ""),
++                notes=raw.get("notes", ""),
++            )
++        )
++    return subs
++
++
++def env(name: str, default: str | None = None) -> str | None:
++    val = os.environ.get(name, default)
++    return val.strip() if isinstance(val, str) else val
++
++
++def mask(secret: str | None) -> str:
++    """Mask a secret for safe logging — never print full keys."""
++    if not secret:
++        return "<missing>"
++    if len(secret) <= 8:
++        return "****"
++    return f"{secret[:4]}…{secret[-4:]}"
+diff --git a/consumption_agent/delivery/__init__.py b/consumption_agent/delivery/__init__.py
+new file mode 100644
+index 0000000..4f28e25
+--- /dev/null
++++ b/consumption_agent/delivery/__init__.py
+@@ -0,0 +1,22 @@
++"""Report delivery channels."""
++from __future__ import annotations
++
++from consumption_agent.config import env
++from consumption_agent.delivery.email import send_email
++from consumption_agent.delivery.sms import send_sms, send_whatsapp
++
++
++def deliver(subject: str, markdown: str, html: str) -> list[str]:
++    """Deliver via every channel that has credentials. Returns status lines."""
++    status: list[str] = []
++
++    if env("REPORT_EMAIL_TO"):
++        status.append(send_email(subject, markdown, html))
++    if env("TWILIO_ACCOUNT_SID") and env("REPORT_SMS_TO"):
++        status.append(send_sms(subject, markdown))
++    if env("TWILIO_ACCOUNT_SID") and env("REPORT_WHATSAPP_TO"):
++        status.append(send_whatsapp(subject, markdown))
++
++    if not status:
++        status.append("No delivery channel configured — report saved to disk only.")
++    return status
+diff --git a/consumption_agent/delivery/email.py b/consumption_agent/delivery/email.py
+new file mode 100644
+index 0000000..545a87b
+--- /dev/null
++++ b/consumption_agent/delivery/email.py
+@@ -0,0 +1,55 @@
++"""Email delivery — SendGrid if configured, else SMTP."""
++from __future__ import annotations
++
++import smtplib
++from email.mime.multipart import MIMEMultipart
++from email.mime.text import MIMEText
++
++import httpx
++
++from consumption_agent.config import env
++
++
++def send_email(subject: str, markdown: str, html: str) -> str:
++    to_addr = env("REPORT_EMAIL_TO")
++    from_addr = env("REPORT_EMAIL_FROM") or "consumption-agent@localhost"
++
++    if env("SENDGRID_API_KEY"):
++        return _send_sendgrid(subject, html, to_addr, from_addr)
++    if env("SMTP_HOST"):
++        return _send_smtp(subject, markdown, html, to_addr, from_addr)
++    return "email: skipped (no SENDGRID_API_KEY or SMTP_HOST)"
++
++
++def _send_sendgrid(subject: str, html: str, to_addr: str, from_addr: str) -> str:
++    resp = httpx.post(
++        "https://api.sendgrid.com/v3/mail/send",
++        headers={"Authorization": f"Bearer {env('SENDGRID_API_KEY')}"},
++        json={
++            "personalizations": [{"to": [{"email": to_addr}]}],
++            "from": {"email": from_addr},
++            "subject": subject,
++            "content": [{"type": "text/html", "value": html}],
++        },
++        timeout=30,
++    )
++    resp.raise_for_status()
++    return f"email: sent to {to_addr} via SendGrid"
++
++
++def _send_smtp(subject, markdown, html, to_addr, from_addr) -> str:
++    msg = MIMEMultipart("alternative")
++    msg["Subject"] = subject
++    msg["From"] = from_addr
++    msg["To"] = to_addr
++    msg.attach(MIMEText(markdown, "plain"))
++    msg.attach(MIMEText(html, "html"))
++
++    host = env("SMTP_HOST")
++    port = int(env("SMTP_PORT") or 587)
++    with smtplib.SMTP(host, port, timeout=30) as server:
++        server.starttls()
++        if env("SMTP_USER"):
++            server.login(env("SMTP_USER"), env("SMTP_PASS"))
++        server.send_message(msg)
++    return f"email: sent to {to_addr} via SMTP {host}:{port}"
+diff --git a/consumption_agent/delivery/sms.py b/consumption_agent/delivery/sms.py
+new file mode 100644
+index 0000000..b7598c4
+--- /dev/null
++++ b/consumption_agent/delivery/sms.py
+@@ -0,0 +1,48 @@
++"""SMS + WhatsApp delivery via Twilio.
++
++A monthly report is too long for one SMS; we send a short summary with a
++pointer to the full report (email / committed artifact).
++"""
++from __future__ import annotations
++
++import httpx
++
++from consumption_agent.config import env
++
++
++def _summary(markdown: str, limit: int = 1400) -> str:
++    # First lines up to the detail table, trimmed to SMS-friendly length.
++    head = []
++    for line in markdown.splitlines():
++        if line.startswith("## Detail"):
++            break
++        head.append(line)
++    text = "\n".join(head).strip()
++    return text[:limit]
++
++
++def _twilio_send(from_: str, to: str, body: str) -> str:
++    sid = env("TWILIO_ACCOUNT_SID")
++    resp = httpx.post(
++        f"https://api.twilio.com/2010-04-01/Accounts/{sid}/Messages.json",
++        auth=(sid, env("TWILIO_AUTH_TOKEN")),
++        data={"From": from_, "To": to, "Body": body},
++        timeout=30,
++    )
++    resp.raise_for_status()
++    return to
++
++
++def send_sms(subject: str, markdown: str) -> str:
++    to = _twilio_send(env("TWILIO_FROM"), env("REPORT_SMS_TO"),
++                      f"{subject}\n\n{_summary(markdown)}")
++    return f"sms: sent to {to} via Twilio"
++
++
++def send_whatsapp(subject: str, markdown: str) -> str:
++    from_ = env("TWILIO_FROM")
++    if not from_.startswith("whatsapp:"):
++        from_ = f"whatsapp:{from_}"
++    to = _twilio_send(from_, env("REPORT_WHATSAPP_TO"),
++                      f"{subject}\n\n{_summary(markdown)}")
++    return f"whatsapp: sent to {to} via Twilio"
+diff --git a/consumption_agent/discovery.py b/consumption_agent/discovery.py
+new file mode 100644
+index 0000000..7f783c6
+--- /dev/null
++++ b/consumption_agent/discovery.py
+@@ -0,0 +1,144 @@
++"""Local AI-tool discovery.
++
++Scans the environment for signs of AI tools the user may be using but hasn't
++wired into the agent, across three signal types:
++
++  1. environment variables (API keys / base URLs)
++  2. config files & directories under $HOME
++  3. installed command-line tools on PATH
++
++This is best-effort and local-only — it surfaces *candidates* on the machine
++it runs on. It cannot see tools tied to your identity elsewhere (browser-only
++SaaS like some chat assistants leave no local trace).
++"""
++from __future__ import annotations
++
++import os
++import shutil
++from pathlib import Path
++
++from consumption_agent.models import DiscoveredTool
++
++# Env-var fingerprints: substring (UPPER) -> friendly tool name.
++_ENV_SIGNATURES = {
++    "ANTHROPIC": "Anthropic / Claude",
++    "OPENAI": "OpenAI / Codex / GPT",
++    "OPENROUTER": "OpenRouter",
++    "GROQ": "Groq",
++    "MISTRAL": "Mistral",
++    "COHERE": "Cohere",
++    "GEMINI": "Google Gemini",
++    "GOOGLE_API_KEY": "Google AI",
++    "GOOGLE_GENAI": "Google Gemini",
++    "VERTEX": "Google Vertex AI",
++    "PERPLEXITY": "Perplexity",
++    "GENSPARK": "Genspark",
++    "MANUS": "Manus",
++    "POE": "Poe",
++    "HUGGINGFACE": "Hugging Face",
++    "HF_TOKEN": "Hugging Face",
++    "REPLICATE": "Replicate",
++    "TOGETHER": "Together AI",
++    "FIREWORKS": "Fireworks AI",
++    "DEEPSEEK": "DeepSeek",
++    "MOONSHOT": "Moonshot / Kimi",
++    "QWEN": "Qwen",
++    "DASHSCOPE": "Alibaba DashScope / Qwen",
++    "XAI": "xAI / Grok",
++    "GROK": "xAI / Grok",
++    "AZURE_OPENAI": "Azure OpenAI",
++    "AWS_BEDROCK": "AWS Bedrock",
++    "BEDROCK": "AWS Bedrock",
++    "STABILITY": "Stability AI",
++    "ELEVENLABS": "ElevenLabs",
++    "MIDJOURNEY": "Midjourney",
++    "RUNWAY": "Runway",
++    "SUNO": "Suno",
++    "CURSOR": "Cursor",
++    "WINDSURF": "Windsurf",
++    "CODEIUM": "Codeium / Windsurf",
++    "COPILOT": "GitHub Copilot",
++    "TABNINE": "Tabnine",
++    "SOURCEGRAPH": "Sourcegraph Cody",
++    "CODY": "Sourcegraph Cody",
++    "DEVIN": "Devin",
++    "LANGCHAIN": "LangChain / LangSmith",
++    "LANGSMITH": "LangSmith",
++    "LLAMA_CLOUD": "LlamaIndex Cloud",
++    "PINECONE": "Pinecone (vector DB)",
++    "WEAVIATE": "Weaviate (vector DB)",
++}
++
++# Config-path fingerprints (relative to $HOME) -> friendly tool name.
++_PATH_SIGNATURES = {
++    ".codex": "OpenAI Codex CLI",
++    ".claude": "Claude Code",
++    ".claude.json": "Claude Code",
++    ".cursor": "Cursor",
++    ".config/github-copilot": "GitHub Copilot",
++    ".config/Code/User/globalStorage/github.copilot": "GitHub Copilot",
++    ".continue": "Continue",
++    ".aider.conf.yml": "Aider",
++    ".ollama": "Ollama",
++    ".config/zed": "Zed AI",
++    ".windsurf": "Windsurf",
++    ".codeium": "Codeium / Windsurf",
++    ".config/genspark": "Genspark",
++    ".genspark": "Genspark",
++    ".config/perplexity": "Perplexity",
++    ".gemini": "Google Gemini CLI",
++    ".config/gcloud": "Google Cloud / Vertex AI",
++    ".cody": "Sourcegraph Cody",
++    ".config/warp-terminal": "Warp AI",
++    ".lmstudio": "LM Studio",
++    ".cache/lm-studio": "LM Studio",
++}
++
++# CLI binaries on PATH -> friendly tool name.
++_CLI_SIGNATURES = {
++    "claude": "Claude Code (CLI)",
++    "codex": "OpenAI Codex (CLI)",
++    "aider": "Aider",
++    "ollama": "Ollama",
++    "cursor": "Cursor",
++    "windsurf": "Windsurf",
++    "cody": "Sourcegraph Cody",
++    "genspark": "Genspark (CLI)",
++    "gemini": "Google Gemini CLI",
++    "llm": "Simon Willison's llm CLI",
++    "sgpt": "Shell-GPT",
++    "gh": "GitHub CLI (Copilot ext?)",
++}
++
++
++def discover(configured_providers: set[str]) -> list[DiscoveredTool]:
++    found: dict[str, DiscoveredTool] = {}
++
++    def add(name: str, evidence: str):
++        configured = any(p in name.lower() for p in configured_providers)
++        existing = found.get(name)
++        if existing is None:
++            found[name] = DiscoveredTool(name, evidence, configured)
++        elif evidence not in existing.evidence:
++            # Merge evidence so a tool found multiple ways shows all signals.
++            existing.evidence = f"{existing.evidence}; {evidence}"
++
++    # 1. Environment variables
++    for var in os.environ:
++        upper = var.upper()
++        for sig, name in _ENV_SIGNATURES.items():
++            if sig in upper:
++                add(name, f"env var {var}")
++
++    # 2. Config files / directories
++    home = Path.home()
++    for rel, name in _PATH_SIGNATURES.items():
++        if (home / rel).exists():
++            add(name, f"config ~/{rel}")
++
++    # 3. Installed CLI tools
++    for binary, name in _CLI_SIGNATURES.items():
++        if shutil.which(binary):
++            add(name, f"CLI `{binary}`")
++
++    return sorted(found.values(), key=lambda t: t.name.lower())
+diff --git a/consumption_agent/models.py b/consumption_agent/models.py
+new file mode 100644
+index 0000000..d0c862d
+--- /dev/null
++++ b/consumption_agent/models.py
+@@ -0,0 +1,75 @@
++"""Core data models shared across providers and the report layer."""
++from __future__ import annotations
++
++from dataclasses import dataclass, field
++from datetime import date
++
++
++@dataclass
++class UsageRecord:
++    """A single day's usage for one tool/model from one provider."""
++
++    provider: str          # e.g. "anthropic"
++    tool: str              # human-readable tool/model, e.g. "claude-opus-4"
++    description: str       # what the tool is / what it was used for
++    day: date              # the usage day (UTC)
++    input_tokens: int = 0
++    output_tokens: int = 0
++    # USD cost for this record. None means "provider gave tokens but not cost".
++    cost_usd: float | None = None
++    # Free-form billing/account context (account id, workspace, invoice, plan).
++    billing: dict = field(default_factory=dict)
++
++    @property
++    def total_tokens(self) -> int:
++        return self.input_tokens + self.output_tokens
++
++
++@dataclass
++class ProviderResult:
++    """Outcome of querying a single provider for a period."""
++
++    provider: str
++    ok: bool
++    records: list[UsageRecord] = field(default_factory=list)
++    # Populated when ok is False — surfaced as a connectivity alert.
++    error: str | None = None
++
++    @property
++    def total_tokens(self) -> int:
++        return sum(r.total_tokens for r in self.records)
++
++    @property
++    def total_cost_usd(self) -> float:
++        return sum(r.cost_usd or 0.0 for r in self.records)
++
++
++@dataclass
++class DiscoveredTool:
++    """An AI tool the discovery scanner found locally but may not be wired in."""
++
++    name: str
++    evidence: str          # how we know (env var name, config path, CLI, ...)
++    configured: bool       # whether the agent already pulls usage for it
++
++
++@dataclass
++class Subscription:
++    """A known AI subscription/tool, active or cancelled.
++
++    Subscriptions can't always be read from an API, so they're declared in
++    config. Cancelled ones are kept so the report shows the full picture of
++    what you pay (or used to pay) for.
++    """
++
++    name: str
++    status: str                       # "active" | "cancelled" | "trial"
++    plan: str = ""                    # e.g. "Pro", "Team", "Plus"
++    monthly_usd: float | None = None  # recurring cost, if known
++    started: str = ""                 # YYYY-MM-DD
++    cancelled_on: str = ""            # YYYY-MM-DD (for cancelled)
++    notes: str = ""
++
++    @property
++    def is_active(self) -> bool:
++        return self.status.lower() == "active"
+diff --git a/consumption_agent/providers/__init__.py b/consumption_agent/providers/__init__.py
+new file mode 100644
+index 0000000..c522218
+--- /dev/null
++++ b/consumption_agent/providers/__init__.py
+@@ -0,0 +1,22 @@
++"""Provider plugins. Each knows how to fetch usage + cost for a date range."""
++from __future__ import annotations
++
++from consumption_agent.providers.anthropic import AnthropicProvider
++from consumption_agent.providers.openai import OpenAIProvider
++from consumption_agent.providers.base import Provider
++
++# Registry of available providers, keyed by config name.
++ALL_PROVIDERS: dict[str, type[Provider]] = {
++    "anthropic": AnthropicProvider,
++    "openai": OpenAIProvider,
++}
++
++
++def build_enabled(config: dict) -> list[Provider]:
++    """Instantiate providers that have credentials available."""
++    enabled: list[Provider] = []
++    for name, cls in ALL_PROVIDERS.items():
++        provider = cls(config)
++        if provider.is_configured():
++            enabled.append(provider)
++    return enabled
+diff --git a/consumption_agent/providers/anthropic.py b/consumption_agent/providers/anthropic.py
+new file mode 100644
+index 0000000..3e7d16f
+--- /dev/null
++++ b/consumption_agent/providers/anthropic.py
+@@ -0,0 +1,101 @@
++"""Anthropic (Claude) provider.
++
++Uses the Admin API usage & cost reports:
++  GET https://api.anthropic.com/v1/organizations/usage_report/messages
++  GET https://api.anthropic.com/v1/organizations/cost_report
++
++Requires an Admin API key (sk-ant-admin...), set as ANTHROPIC_ADMIN_KEY.
++Docs: https://docs.anthropic.com/en/api/admin-api/usage-cost
++"""
++from __future__ import annotations
++
++from datetime import date, datetime, timezone
++
++import httpx
++
++from consumption_agent.config import env
++from consumption_agent.models import ProviderResult, UsageRecord
++from consumption_agent.providers.base import Provider, distribute_costs, paginate
++
++_BASE = "https://api.anthropic.com/v1/organizations"
++_API_VERSION = "2023-06-01"
++
++
++class AnthropicProvider(Provider):
++    name = "anthropic"
++
++    def is_configured(self) -> bool:
++        return bool(env("ANTHROPIC_ADMIN_KEY"))
++
++    def _headers(self) -> dict:
++        return {
++            "x-api-key": env("ANTHROPIC_ADMIN_KEY"),
++            "anthropic-version": _API_VERSION,
++        }
++
++    def _iso(self, d: date) -> str:
++        return datetime(d.year, d.month, d.day, tzinfo=timezone.utc).isoformat()
++
++    def fetch(self, start: date, end: date) -> ProviderResult:
++        try:
++            usage = self._fetch_usage(start, end)
++            self._merge_costs(usage, start, end)
++            return ProviderResult(self.name, ok=True, records=list(usage.values()))
++        except Exception as exc:  # noqa: BLE001 - surfaced as connectivity alert
++            return ProviderResult(self.name, ok=False, error=str(exc))
++
++    def _fetch_usage(self, start: date, end: date) -> dict[tuple, UsageRecord]:
++        """Token usage bucketed by day + model."""
++        records: dict[tuple, UsageRecord] = {}
++        params = {
++            "starting_at": self._iso(start),
++            "ending_at": self._iso(end),
++            "bucket_width": "1d",
++            "group_by[]": "model",
++        }
++        with httpx.Client(timeout=60) as client:
++            url = f"{_BASE}/usage_report/messages"
++            for bucket in paginate(client, url, params, self._headers()):
++                day = self._parse_day(bucket.get("starting_at"))
++                for item in bucket.get("results", []):
++                    model = item.get("model") or "unknown"
++                    key = (day, model)
++                    rec = records.get(key)
++                    if rec is None:
++                        rec = UsageRecord(
++                            provider=self.name,
++                            tool=model,
++                            description=f"Anthropic Claude model: {model}",
++                            day=day,
++                        )
++                        records[key] = rec
++                    rec.input_tokens += int(item.get("uncached_input_tokens", 0))
++                    rec.input_tokens += int(item.get("cache_read_input_tokens", 0))
++                    rec.input_tokens += int(item.get("cache_creation_input_tokens", 0))
++                    rec.output_tokens += int(item.get("output_tokens", 0))
++        return records
++
++    def _merge_costs(self, usage: dict, start: date, end: date) -> None:
++        """Attach USD cost from the cost report, distributed by day."""
++        params = {
++            "starting_at": self._iso(start),
++            "ending_at": self._iso(end),
++            "bucket_width": "1d",
++            "group_by[]": "description",
++        }
++        cost_by_day: dict[date, float] = {}
++        with httpx.Client(timeout=60) as client:
++            url = f"{_BASE}/cost_report"
++            for bucket in paginate(client, url, params, self._headers()):
++                day = self._parse_day(bucket.get("starting_at"))
++                for item in bucket.get("results", []):
++                    amount = float(item.get("amount", 0.0))
++                    cost_by_day[day] = cost_by_day.get(day, 0.0) + amount
++
++        distribute_costs(self.name, usage, cost_by_day, "anthropic_cost_report")
++
++    @staticmethod
++    def _parse_day(value: str | None) -> date:
++        if not value:
++            return date.today()
++        return datetime.fromisoformat(value.replace("Z", "+00:00")).date()
+diff --git a/consumption_agent/providers/base.py b/consumption_agent/providers/base.py
+new file mode 100644
+index 0000000..504c307
+--- /dev/null
++++ b/consumption_agent/providers/base.py
+@@ -0,0 +1,103 @@
++"""Provider interface."""
++from __future__ import annotations
++
++from abc import ABC, abstractmethod
++from datetime import date
++
++import httpx
++
++from consumption_agent.models import ProviderResult, UsageRecord
++
++# Hard ceiling so a misbehaving API (has_more=true forever, or a repeated
++# next_page token) can't hang report generation.
++MAX_PAGES = 1000
++
++
++class PaginationError(RuntimeError):
++    """Raised when a usage/cost API fails to terminate pagination."""
++
++
++def paginate(client: httpx.Client, url: str, params: dict, headers: dict,
++             *, max_pages: int = MAX_PAGES):
++    """Yield each ``data`` bucket across pages, guarding against non-termination.
++
++    Stops when ``has_more``/``next_page`` is falsy. Raises PaginationError if a
++    page token repeats or the page count exceeds ``max_pages`` — the caller
++    catches it and surfaces ok=False.
++    """
++    seen: set = set()
++    page = None
++    count = 0
++    while True:
++        q = dict(params)
++        if page:
++            q["page"] = page
++        resp = client.get(url, headers=headers, params=q)
++        resp.raise_for_status()
++        payload = resp.json()
++        for bucket in payload.get("data", []):
++            yield bucket
++        count += 1
++        if not (payload.get("has_more") and payload.get("next_page")):
++            return
++        page = payload["next_page"]
++        if page in seen or count >= max_pages:
++            raise PaginationError(
++                f"pagination did not terminate (page={page!r}, pages={count})"
++            )
++        seen.add(page)
++
++
++def distribute_costs(provider: str, usage: dict, cost_by_day: dict, source: str) -> None:
++    """Attach each day's cost to that day's records, in place.
++
++    Cost is split across records by token share. When a day has cost but no
++    token-bearing records, the spend is kept as an explicit ``unallocated``
++    record so totals (derived from records) are never under-reported.
++    """
++    for day, day_cost in cost_by_day.items():
++        if not day_cost:
++            continue
++        day_records = [r for (d, _), r in usage.items() if d == day]
++        total_tokens = sum(r.total_tokens for r in day_records)
++        if day_records and total_tokens > 0:
++            for r in day_records:
++                share = r.total_tokens / total_tokens
++                r.cost_usd = (r.cost_usd or 0.0) + day_cost * share
++                r.billing.setdefault("currency", "USD")
++                r.billing.setdefault("source", source)
++        else:
++            key = (day, "__unallocated__")
++            rec = usage.get(key)
++            if rec is None:
++                rec = UsageRecord(
++                    provider=provider,
++                    tool="unallocated",
++                    description=f"{provider} cost with no matching token usage",
++                    day=day,
++                    billing={"currency": "USD", "source": source},
++                )
++                usage[key] = rec
++            rec.cost_usd = (rec.cost_usd or 0.0) + day_cost
++
++
++class Provider(ABC):
++    """Base class for a usage/cost data source.
++
++    Implementations must never raise on network/credential failure: they
++    return a ProviderResult with ok=False and an error message so the run
++    can surface a connectivity alert instead of crashing.
++    """
++
++    name: str = "base"
++
++    def __init__(self, config: dict):
++        self.config = config
++
++    @abstractmethod
++    def is_configured(self) -> bool:
++        """True if the credentials needed to query this provider are present."""
++
++    @abstractmethod
++    def fetch(self, start: date, end: date) -> ProviderResult:
++        """Fetch usage records for [start, end] inclusive."""
+diff --git a/consumption_agent/providers/openai.py b/consumption_agent/providers/openai.py
+new file mode 100644
+index 0000000..0cfc646
+--- /dev/null
++++ b/consumption_agent/providers/openai.py
+@@ -0,0 +1,94 @@
++"""OpenAI (Codex / GPT) provider.
++
++Uses the organization Usage + Costs API:
++  GET https://api.openai.com/v1/organizations/usage/completions
++  GET https://api.openai.com/v1/organizations/costs
++
++Requires an admin key with usage scope, set as OPENAI_ADMIN_KEY.
++Docs: https://platform.openai.com/docs/api-reference/usage
++"""
++from __future__ import annotations
++
++from datetime import date, datetime, timezone
++
++import httpx
++
++from consumption_agent.config import env
++from consumption_agent.models import ProviderResult, UsageRecord
++from consumption_agent.providers.base import Provider, distribute_costs, paginate
++
++_BASE = "https://api.openai.com/v1/organizations"
++
++
++class OpenAIProvider(Provider):
++    name = "openai"
++
++    def is_configured(self) -> bool:
++        return bool(env("OPENAI_ADMIN_KEY"))
++
++    def _headers(self) -> dict:
++        return {"Authorization": f"Bearer {env('OPENAI_ADMIN_KEY')}"}
++
++    @staticmethod
++    def _ts(d: date) -> int:
++        return int(datetime(d.year, d.month, d.day, tzinfo=timezone.utc).timestamp())
++
++    def fetch(self, start: date, end: date) -> ProviderResult:
++        try:
++            usage = self._fetch_usage(start, end)
++            self._merge_costs(usage, start, end)
++            return ProviderResult(self.name, ok=True, records=list(usage.values()))
++        except Exception as exc:  # noqa: BLE001 - surfaced as connectivity alert
++            return ProviderResult(self.name, ok=False, error=str(exc))
++
++    def _paginate(self, client: httpx.Client, path: str, params: dict):
++        return paginate(client, f"{_BASE}/{path}", params, self._headers())
++
++    def _fetch_usage(self, start: date, end: date) -> dict[tuple, UsageRecord]:
++        records: dict[tuple, UsageRecord] = {}
++        params = {
++            "start_time": self._ts(start),
++            "end_time": self._ts(end),
++            "bucket_width": "1d",
++            "group_by[]": "model",
++            "limit": 31,
++        }
++        with httpx.Client(timeout=60) as client:
++            for bucket in self._paginate(client, "usage/completions", params):
++                day = datetime.fromtimestamp(
++                    bucket.get("start_time", 0), tz=timezone.utc
++                ).date()
++                for item in bucket.get("results", []):
++                    model = item.get("model") or "unknown"
++                    key = (day, model)
++                    rec = records.get(key)
++                    if rec is None:
++                        rec = UsageRecord(
++                            provider=self.name,
++                            tool=model,
++                            description=f"OpenAI model: {model}",
++                            day=day,
++                        )
++                        records[key] = rec
++                    rec.input_tokens += int(item.get("input_tokens", 0))
++                    rec.output_tokens += int(item.get("output_tokens", 0))
++        return records
++
++    def _merge_costs(self, usage: dict, start: date, end: date) -> None:
++        params = {
++            "start_time": self._ts(start),
++            "end_time": self._ts(end),
++            "bucket_width": "1d",
++            "limit": 31,
++        }
++        cost_by_day: dict[date, float] = {}
++        with httpx.Client(timeout=60) as client:
++            for bucket in self._paginate(client, "costs", params):
++                day = datetime.fromtimestamp(
++                    bucket.get("start_time", 0), tz=timezone.utc
++                ).date()
++                for item in bucket.get("results", []):
++                    amount = float((item.get("amount") or {}).get("value", 0.0))
++                    cost_by_day[day] = cost_by_day.get(day, 0.0) + amount
++
++        distribute_costs(self.name, usage, cost_by_day, "openai_costs_api")
+diff --git a/consumption_agent/report.py b/consumption_agent/report.py
+new file mode 100644
+index 0000000..f2ee322
+--- /dev/null
++++ b/consumption_agent/report.py
+@@ -0,0 +1,372 @@
++"""Aggregate provider results + discovery + subscriptions into reports.
++
++Produces two artifacts:
++  * Markdown  — plain text, used for SMS/WhatsApp summaries and git history.
++  * HTML      — a self-contained styled dashboard (no external assets/JS).
++"""
++from __future__ import annotations
++
++import html
++from collections import defaultdict
++from datetime import date
++
++from consumption_agent.models import DiscoveredTool, ProviderResult, Subscription
++
++
++def _fmt_usd(v: float | None) -> str:
++    return f"${v:,.2f}" if v is not None else "—"
++
++
++def _tool_rollup(results: list[ProviderResult]):
++    """Yield (provider, tool, desc, in, out, cost, billing) aggregated by tool."""
++    rows = []
++    for r in results:
++        if not r.ok:
++            continue
++        by_tool: dict[str, list] = defaultdict(list)
++        for rec in r.records:
++            by_tool[rec.tool].append(rec)
++        for tool, recs in sorted(by_tool.items()):
++            rows.append((
++                r.provider,
++                tool,
++                recs[0].description,
++                sum(x.input_tokens for x in recs),
++                sum(x.output_tokens for x in recs),
++                sum(x.cost_usd or 0.0 for x in recs),
++                recs[0].billing.get("source", "—"),
++            ))
++    return rows
++
++
++# --------------------------------------------------------------------------- #
++# JSON (structured) — consumed by the web API / React dashboard
++# --------------------------------------------------------------------------- #
++def build_data(
++    start: date,
++    end: date,
++    results: list[ProviderResult],
++    discovered: list[DiscoveredTool],
++    subscriptions: list[Subscription] | None = None,
++) -> dict:
++    """Build a JSON-serializable snapshot shared by the API and the frontend.
++
++    This is the single source of truth for the numbers; build_html and
++    build_markdown render the same rollup for static/email output.
++    """
++    subscriptions = subscriptions or []
++    rows = _tool_rollup(results)
++
++    usage_tokens = sum(r.total_tokens for r in results if r.ok)
++    usage_cost = sum(r.total_cost_usd for r in results if r.ok)
++    sub_cost = sum(s.monthly_usd or 0.0 for s in subscriptions if s.is_active)
++
++    by_tool = [
++        {
++            "provider": prov,
++            "tool": tool,
++            "description": desc,
++            "input_tokens": din,
++            "output_tokens": dout,
++            "total_tokens": din + dout,
++            "cost_usd": round(cost, 4),
++            "billing": billing,
++        }
++        for prov, tool, desc, din, dout, cost, billing in rows
++    ]
++
++    return {
++        "window": {"start": start.isoformat(), "end": end.isoformat()},
++        "summary": {
++            "providers": [
++                {
++                    "provider": r.provider,
++                    "ok": r.ok,
++                    "total_tokens": r.total_tokens,
++                    "total_cost_usd": round(r.total_cost_usd, 4),
++                }
++                for r in results
++            ],
++            "usage_tokens": usage_tokens,
++            "usage_cost_usd": round(usage_cost, 2),
++            "subscriptions_monthly_usd": round(sub_cost, 2),
++            "grand_total_usd": round(usage_cost + sub_cost, 2),
++            "untracked_tools": sum(1 for t in discovered if not t.configured),
++        },
++        "alerts": [
++            {"provider": r.provider, "error": r.error} for r in results if not r.ok
++        ],
++        "cost_by_tool": sorted(
++            (
++                {"provider": t["provider"], "tool": t["tool"], "cost_usd": t["cost_usd"]}
++                for t in by_tool
++            ),
++            key=lambda x: x["cost_usd"],
++            reverse=True,
++        ),
++        "tools": by_tool,
++        "subscriptions": [
++            {
++                "name": s.name,
++                "status": s.status,
++                "plan": s.plan,
++                "monthly_usd": s.monthly_usd,
++                "started": s.started,
++                "cancelled_on": s.cancelled_on,
++                "notes": s.notes,
++                "is_active": s.is_active,
++            }
++            for s in subscriptions
++        ],
++        "discovered": [
++            {"name": t.name, "evidence": t.evidence, "configured": t.configured}
++            for t in discovered
++        ],
++    }
++
++
++# --------------------------------------------------------------------------- #
++# Markdown (plain text)
++# --------------------------------------------------------------------------- #
++def build_markdown(
++    start: date,
++    end: date,
++    results: list[ProviderResult],
++    discovered: list[DiscoveredTool],
++    subscriptions: list[Subscription] | None = None,
++) -> str:
++    subscriptions = subscriptions or []
++    lines: list[str] = [f"# AI Consumption Report — {start} to {end}\n"]
++
++    alerts = [r for r in results if not r.ok]
++    if alerts:
++        lines.append("## ⚠️ Connectivity alerts\n")
++        for r in alerts:
++            lines.append(f"- **{r.provider}**: {r.error}")
++        lines.append("")
++
++    grand_tokens = sum(r.total_tokens for r in results if r.ok)
++    grand_cost = sum(r.total_cost_usd for r in results if r.ok)
++    sub_cost = sum(s.monthly_usd or 0.0 for s in subscriptions if s.is_active)
++    lines.append("## Summary\n")
++    lines.append("| Provider | Total tokens | Total cost |")
++    lines.append("|----------|-------------:|-----------:|")
++    for r in results:
++        if r.ok:
++            lines.append(
++                f"| {r.provider} | {r.total_tokens:,} | {_fmt_usd(r.total_cost_usd)} |"
++            )
++    lines.append(f"| **Usage total** | **{grand_tokens:,}** | **{_fmt_usd(grand_cost)}** |")
++    lines.append(f"| Active subscriptions | — | {_fmt_usd(sub_cost)}/mo |")
++    lines.append(f"| **Grand total** | — | **{_fmt_usd(grand_cost + sub_cost)}** |\n")
++
++    lines.append("## Detail by tool\n")
++    lines.append("| Provider | Tool | Description | Tokens (in/out) | Cost | Billing |")
++    lines.append("|----------|------|-------------|----------------:|-----:|---------|")
++    for prov, tool, desc, din, dout, cost, billing in _tool_rollup(results):
++        lines.append(
++            f"| {prov} | {tool} | {desc} | {din:,} / {dout:,} | {_fmt_usd(cost)} | {billing} |"
++        )
++    lines.append("")
++
++    if subscriptions:
++        lines.append("## Subscriptions (incl. cancelled)\n")
++        lines.append("| Tool | Status | Plan | Monthly | Started | Cancelled |")
++        lines.append("|------|--------|------|--------:|---------|-----------|")
++        for s in subscriptions:
++            lines.append(
++                f"| {s.name} | {s.status} | {s.plan or '—'} | "
++                f"{_fmt_usd(s.monthly_usd)} | {s.started or '—'} | {s.cancelled_on or '—'} |"
++            )
++        lines.append("")
++
++    if discovered:
++        lines.append("## 🔎 Discovered tools (not yet tracked)\n")
++        lines.append("| Tool | Evidence | Tracked? |")
++        lines.append("|------|----------|----------|")
++        for t in discovered:
++            lines.append(f"| {t.name} | {t.evidence} | {'yes' if t.configured else 'no'} |")
++        lines.append("")
++
++    lines.append("---\n")
++    lines.append(f"_Generated by Consumption Agent. Window {start} → {end}._")
++    return "\n".join(lines)
++
++
++# --------------------------------------------------------------------------- #
++# HTML dashboard
++# --------------------------------------------------------------------------- #
++_CSS = """
++:root{--bg:#0f1221;--card:#1a1f37;--ink:#e9ecf5;--muted:#9aa3c0;--line:#2a3155;
++--accent:#6c8cff;--good:#34d399;--warn:#fbbf24;--bad:#f87171;--chip:#252b4a;}
++*{box-sizing:border-box}
++body{margin:0;background:linear-gradient(160deg,#0c0f1d,#141831);color:var(--ink);
++font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;line-height:1.5;}
++.wrap{max-width:1040px;margin:0 auto;padding:32px 20px 64px;}
++h1{font-size:26px;margin:0 0 4px} .sub{color:var(--muted);margin:0 0 24px}
++h2{font-size:18px;margin:32px 0 12px;display:flex;align-items:center;gap:8px}
++.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px}
++.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px 18px}
++.card .label{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.06em}
++.card .value{font-size:26px;font-weight:700;margin-top:6px}
++.card .value.cost{color:var(--good)}
++.alert{background:rgba(248,113,113,.12);border:1px solid rgba(248,113,113,.5);
++border-radius:12px;padding:12px 16px;margin:16px 0}
++.alert b{color:var(--bad)}
++table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);
++border-radius:12px;overflow:hidden;font-size:14px}
++th,td{padding:10px 12px;text-align:left;border-bottom:1px solid var(--line)}
++th{background:#212747;color:var(--muted);font-weight:600;
++text-transform:uppercase;font-size:11px;letter-spacing:.05em}
++tr:last-child td{border-bottom:none}
++td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
++.bar-row{display:grid;grid-template-columns:200px 1fr 90px;gap:10px;align-items:center;margin:6px 0}
++.bar-row .name{color:var(--muted);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
++.bar{height:14px;border-radius:7px;background:linear-gradient(90deg,var(--accent),#9b7bff)}
++.bar-row .amt{text-align:right;font-variant-numeric:tabular-nums;font-size:13px}
++.chip{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:600}
++.chip.active{background:rgba(52,211,153,.15);color:var(--good)}
++.chip.cancelled{background:rgba(248,113,113,.15);color:var(--bad)}
++.chip.trial{background:rgba(251,191,36,.15);color:var(--warn)}
++.chip.yes{background:rgba(52,211,153,.15);color:var(--good)}
++.chip.no{background:rgba(154,163,192,.18);color:var(--muted)}
++.cancelled-row td{opacity:.62}
++.foot{color:var(--muted);font-size:12px;margin-top:32px;border-top:1px solid var(--line);padding-top:14px}
++code{background:var(--chip);padding:1px 6px;border-radius:6px;font-size:12px}
++"""
++
++
++def _esc(s) -> str:
++    return html.escape(str(s))
++
++
++# Known subscription statuses → CSS chip class. Anything else is rendered with
++# the neutral "no" class so hostile config can't inject markup via class attrs.
++_STATUS_CLASSES = {"active", "cancelled", "trial"}
++
++
++def _status_class(status: str) -> str:
++    s = (status or "").lower()
++    return s if s in _STATUS_CLASSES else "no"
++
++
++def _bar_chart(rows) -> str:
++    """Horizontal cost bars for the top tools by spend."""
++    items = sorted(rows, key=lambda r: r[5], reverse=True)[:8]
++    if not items:
++        return "<p class='sub'>No usage cost recorded for this period.</p>"
++    top = max((r[5] for r in items), default=1) or 1
++    out = []
++    for prov, tool, _desc, _i, _o, cost, _b in items:
++        pct = max(2, round(cost / top * 100))
++        out.append(
++            f"<div class='bar-row'><div class='name'>{_esc(prov)} · {_esc(tool)}</div>"
++            f"<div class='bar' style='width:{pct}%'></div>"
++            f"<div class='amt'>{_fmt_usd(cost)}</div></div>"
++        )
++    return "\n".join(out)
++
++
++def build_html(
++    start: date,
++    end: date,
++    results: list[ProviderResult],
++    discovered: list[DiscoveredTool],
++    subscriptions: list[Subscription] | None = None,
++) -> str:
++    subscriptions = subscriptions or []
++    rows = _tool_rollup(results)
++    grand_tokens = sum(r.total_tokens for r in results if r.ok)
++    grand_cost = sum(r.total_cost_usd for r in results if r.ok)
++    sub_cost = sum(s.monthly_usd or 0.0 for s in subscriptions if s.is_active)
++    alerts = [r for r in results if not r.ok]
++    n_untracked = sum(1 for t in discovered if not t.configured)
++
++    p = []
++    p.append("<!doctype html><html lang='en'><head><meta charset='utf-8'>")
++    p.append("<meta name='viewport' content='width=device-width,initial-scale=1'>")
++    p.append("<title>AI Consumption Report</title>")
++    p.append(f"<style>{_CSS}</style></head><body><div class='wrap'>")
++    p.append("<h1>AI Consumption Report</h1>")
++    p.append(f"<p class='sub'>Reporting window {start} → {end}</p>")
++
++    # Summary cards
++    p.append("<div class='cards'>")
++    p.append(f"<div class='card'><div class='label'>Total tokens</div>"
++             f"<div class='value'>{grand_tokens:,}</div></div>")
++    p.append(f"<div class='card'><div class='label'>Usage cost</div>"
++             f"<div class='value cost'>{_fmt_usd(grand_cost)}</div></div>")
++    p.append(f"<div class='card'><div class='label'>Subscriptions /mo</div>"
++             f"<div class='value cost'>{_fmt_usd(sub_cost)}</div></div>")
++    p.append(f"<div class='card'><div class='label'>Grand total</div>"
++             f"<div class='value cost'>{_fmt_usd(grand_cost + sub_cost)}</div></div>")
++    p.append(f"<div class='card'><div class='label'>Untracked tools</div>"
++             f"<div class='value'>{n_untracked}</div></div>")
++    p.append("</div>")
++
++    # Alerts
++    if alerts:
++        p.append("<h2>⚠️ Connectivity alerts</h2>")
++        for r in alerts:
++            p.append(f"<div class='alert'><b>{_esc(r.provider)}</b> — {_esc(r.error)}</div>")
++
++    # Cost chart
++    p.append("<h2>💸 Cost by tool</h2>")
++    p.append(_bar_chart(rows))
++
++    # Detail table
++    p.append("<h2>📊 Detail by tool</h2>")
++    p.append("<table><thead><tr><th>Provider</th><th>Tool</th><th>Description</th>"
++             "<th class='num'>Input</th><th class='num'>Output</th>"
++             "<th class='num'>Cost</th><th>Billing</th></tr></thead><tbody>")
++    for prov, tool, desc, din, dout, cost, billing in rows:
++        p.append(f"<tr><td>{_esc(prov)}</td><td><b>{_esc(tool)}</b></td>"
++                 f"<td>{_esc(desc)}</td><td class='num'>{din:,}</td>"
++                 f"<td class='num'>{dout:,}</td><td class='num'>{_fmt_usd(cost)}</td>"
++                 f"<td><code>{_esc(billing)}</code></td></tr>")
++    if not rows:
++        p.append("<tr><td colspan='7' class='sub'>No usage data for this period.</td></tr>")
++    p.append("</tbody></table>")
++
++    # Subscriptions (incl cancelled)
++    if subscriptions:
++        p.append("<h2>🧾 Subscriptions <span class='sub'>(incl. cancelled)</span></h2>")
++        p.append("<table><thead><tr><th>Tool</th><th>Status</th><th>Plan</th>"
++                 "<th class='num'>Monthly</th><th>Started</th><th>Cancelled</th>"
++                 "<th>Notes</th></tr></thead><tbody>")
++        for s in subscriptions:
++            cls = "cancelled-row" if not s.is_active else ""
++            chip = _status_class(s.status)
++            p.append(f"<tr class='{cls}'><td><b>{_esc(s.name)}</b></td>"
++                     f"<td><span class='chip {chip}'>{_esc(s.status)}</span></td>"
++                     f"<td>{_esc(s.plan or '—')}</td>"
++                     f"<td class='num'>{_fmt_usd(s.monthly_usd)}</td>"
++                     f"<td>{_esc(s.started or '—')}</td>"
++                     f"<td>{_esc(s.cancelled_on or '—')}</td>"
++                     f"<td class='sub'>{_esc(s.notes or '')}</td></tr>")
++        p.append("</tbody></table>")
++
++    # Discovered tools
++    if discovered:
++        p.append("<h2>🔎 Discovered tools <span class='sub'>(found locally)</span></h2>")
++        p.append("<table><thead><tr><th>Tool</th><th>Evidence</th>"
++                 "<th>Tracked?</th></tr></thead><tbody>")
++        for t in discovered:
++            chip = "yes" if t.configured else "no"
++            label = "tracked" if t.configured else "not tracked"
++            p.append(f"<tr><td><b>{_esc(t.name)}</b></td><td>{_esc(t.evidence)}</td>"
++                     f"<td><span class='chip {chip}'>{label}</span></td></tr>")
++        p.append("</tbody></table>")
++
++    p.append(f"<div class='foot'>Generated by Consumption Agent · window {start} → {end}. "
++             "Usage cost from provider APIs; subscriptions are declared in config. "
++             "Discovery is local-only and best-effort.</div>")
++    p.append("</div></body></html>")
++    return "".join(p)
++
++
++# Backwards-compatible alias (older callers passed markdown in).
++def markdown_to_html(md: str) -> str:  # pragma: no cover - legacy shim
++    body = html.escape(md)
++    return (f"<!doctype html><html><head><meta charset='utf-8'><style>{_CSS}</style>"
++            f"</head><body><div class='wrap'><pre>{body}</pre></div></body></html>")
+diff --git a/consumption_agent/service.py b/consumption_agent/service.py
+new file mode 100644
+index 0000000..0d3753c
+--- /dev/null
++++ b/consumption_agent/service.py
+@@ -0,0 +1,83 @@
++"""Orchestration shared by the CLI and the web API.
++
++Keeps the "run the providers, discover tools, assemble a report" logic in one
++place so the CLI, the FastAPI endpoints, and tests all behave identically.
++"""
++from __future__ import annotations
++
++import calendar
++from datetime import date, datetime, timedelta
++
++from consumption_agent import REPORTING_EPOCH
++from consumption_agent.config import load_config, load_subscriptions
++from consumption_agent.discovery import discover as discover_tools
++from consumption_agent.models import ProviderResult
++from consumption_agent.providers import ALL_PROVIDERS, build_enabled
++from consumption_agent.report import build_data, build_html, build_markdown
++
++_EPOCH = datetime.strptime(REPORTING_EPOCH, "%Y-%m-%d").date()
++
++
++def default_window(today: date | None = None) -> tuple[date, date]:
++    """The current calendar month, clamped to the reporting epoch."""
++    today = today or date.today()
++    start = today.replace(day=1)
++    end = today.replace(day=calendar.monthrange(today.year, today.month)[1])
++    return max(start, _EPOCH), end
++
++
++def previous_month_window(today: date | None = None) -> tuple[date, date]:
++    """The full calendar month *before* ``today`` (clamped to the epoch).
++
++    Used by the scheduled job so a run on the 1st reports the month that just
++    ended, regardless of how many days the months have.
++    """
++    today = today or date.today()
++    first_this = today.replace(day=1)
++    end = first_this - timedelta(days=1)        # last day of previous month
++    start = end.replace(day=1)                   # first day of previous month
++    return max(start, _EPOCH), end
++
++
++def clamp_epoch(d: date) -> date:
++    return max(d, _EPOCH)
++
++
++def collect(start: date, end: date) -> list[ProviderResult]:
++    """Fetch every configured provider for the window (never raises)."""
++    config = load_config()
++    return [p.fetch(start, end) for p in build_enabled(config)]
++
++
++def run_report(start: date, end: date) -> dict:
++    """Run all providers and return the structured JSON snapshot."""
++    config = load_config()
++    providers = build_enabled(config)
++    results = [p.fetch(start, end) for p in providers]
++    configured = {p.name for p in providers}
++    discovered = discover_tools(configured)
++    subscriptions = load_subscriptions(config)
++    return build_data(start, end, results, discovered, subscriptions)
++
++
++def render(start: date, end: date) -> tuple[dict, str, str]:
++    """Return (data, markdown, html) for a window in a single pass."""
++    config = load_config()
++    providers = build_enabled(config)
++    results = [p.fetch(start, end) for p in providers]
++    configured = {p.name for p in providers}
++    discovered = discover_tools(configured)
++    subscriptions = load_subscriptions(config)
++    data = build_data(start, end, results, discovered, subscriptions)
++    md = build_markdown(start, end, results, discovered, subscriptions)
++    html = build_html(start, end, results, discovered, subscriptions)
++    return data, md, html
++
++
++def provider_status() -> list[dict]:
++    """Whether each known provider has credentials available."""
++    config = load_config()
++    out = []
++    for name, cls in ALL_PROVIDERS.items():
++        out.append({"provider": name, "configured": cls(config).is_configured()})
++    return out
+diff --git a/frontend/index.html b/frontend/index.html
+new file mode 100644
+index 0000000..3c230cb
+--- /dev/null
++++ b/frontend/index.html
+@@ -0,0 +1,12 @@
++<!doctype html>
++<html lang="en">
++  <head>
++    <meta charset="utf-8" />
++    <meta name="viewport" content="width=device-width, initial-scale=1" />
++    <title>AI Consumption Dashboard</title>
++  </head>
++  <body>
++    <div id="root"></div>
++    <script type="module" src="/src/main.jsx"></script>
++  </body>
++</html>
+diff --git a/frontend/package.json b/frontend/package.json
+new file mode 100644
+index 0000000..4af419e
+--- /dev/null
++++ b/frontend/package.json
+@@ -0,0 +1,20 @@
++{
++  "name": "consumption-agent-frontend",
++  "private": true,
++  "version": "0.1.0",
++  "type": "module",
++  "description": "React dashboard for the Consumption Agent.",
++  "scripts": {
++    "dev": "vite",
++    "build": "vite build",
++    "preview": "vite preview"
++  },
++  "dependencies": {
++    "react": "^18.3.1",
++    "react-dom": "^18.3.1"
++  },
++  "devDependencies": {
++    "@vitejs/plugin-react": "^4.3.4",
++    "vite": "^5.4.11"
++  }
++}
+diff --git a/frontend/src/App.jsx b/frontend/src/App.jsx
+new file mode 100644
+index 0000000..b5204d0
+--- /dev/null
++++ b/frontend/src/App.jsx
+@@ -0,0 +1,106 @@
++import { useCallback, useEffect, useState } from "react";
++import { fetchReport, fetchProviders } from "./api.js";
++import Controls from "./components/Controls.jsx";
++import SummaryCards from "./components/SummaryCards.jsx";
++import AlertBanner from "./components/AlertBanner.jsx";
++import CostBarChart from "./components/CostBarChart.jsx";
++import DetailTable from "./components/DetailTable.jsx";
++import SubscriptionsTable from "./components/SubscriptionsTable.jsx";
++import DiscoveredTable from "./components/DiscoveredTable.jsx";
++
++function monthDefaults() {
++  const now = new Date();
++  const start = new Date(now.getFullYear(), now.getMonth(), 1);
++  const end = new Date(now.getFullYear(), now.getMonth() + 1, 0);
++  // Format from local date parts — toISOString() would shift the date in
++  // positive-UTC timezones (e.g. Asia/Jerusalem) and pick the wrong month.
++  const iso = (d) => {
++    const m = String(d.getMonth() + 1).padStart(2, "0");
++    const day = String(d.getDate()).padStart(2, "0");
++    return `${d.getFullYear()}-${m}-${day}`;
++  };
++  return { start: iso(start), end: iso(end) };
++}
++
++export default function App() {
++  const defaults = monthDefaults();
++  const [start, setStart] = useState(defaults.start);
++  const [end, setEnd] = useState(defaults.end);
++  const [data, setData] = useState(null);
++  const [providers, setProviders] = useState(null);
++  const [loading, setLoading] = useState(false);
++  const [error, setError] = useState(null);
++
++  const run = useCallback(async () => {
++    setLoading(true);
++    setError(null);
++    try {
++      const d = await fetchReport({ start, end });
++      setData(d);
++    } catch (e) {
++      setError(e.message);
++    } finally {
++      setLoading(false);
++    }
++  }, [start, end]);
++
++  // Initial load.
++  useEffect(() => {
++    fetchProviders()
++      .then((r) => setProviders(r.providers))
++      .catch(() => setProviders(null));
++    run();
++    // eslint-disable-next-line react-hooks/exhaustive-deps
++  }, []);
++
++  return (
++    <div className="wrap">
++      <h1>AI Consumption Dashboard</h1>
++      <p className="sub">
++        {data
++          ? `Reporting window ${data.window.start} → ${data.window.end}`
++          : "Track AI tool token consumption and cost"}
++      </p>
++
++      <Controls
++        start={start}
++        end={end}
++        onStart={setStart}
++        onEnd={setEnd}
++        onRun={run}
++        loading={loading}
++        providers={providers}
++      />
++
++      {error && (
++        <div className="alert">
++          <b>Error</b> — {error}
++        </div>
++      )}
++
++      {data && (
++        <>
++          <SummaryCards summary={data.summary} />
++          <AlertBanner alerts={data.alerts} />
++
++          <h2>💸 Cost by tool</h2>
++          <CostBarChart items={data.cost_by_tool} />
++
++          <h2>📊 Detail by tool</h2>
++          <DetailTable tools={data.tools} />
++
++          <SubscriptionsTable subscriptions={data.subscriptions} />
++          <DiscoveredTable discovered={data.discovered} />
++
++          <div className="foot">
++            Generated by Consumption Agent · window {data.window.start} →{" "}
++            {data.window.end}. Usage cost from provider APIs; subscriptions are
++            declared in config. Discovery is local-only and best-effort.
++          </div>
++        </>
++      )}
++
++      {!data && loading && <p className="sub">Loading…</p>}
++    </div>
++  );
++}
+diff --git a/frontend/src/api.js b/frontend/src/api.js
+new file mode 100644
+index 0000000..26d9877
+--- /dev/null
++++ b/frontend/src/api.js
+@@ -0,0 +1,32 @@
++// Thin API client. Same-origin in production; proxied to :8000 in dev.
++
++async function getJSON(url) {
++  const res = await fetch(url);
++  if (!res.ok) {
++    let detail = `${res.status} ${res.statusText}`;
++    try {
++      const body = await res.json();
++      if (body && body.detail) detail = body.detail;
++    } catch {
++      /* non-JSON error body */
++    }
++    throw new Error(detail);
++  }
++  return res.json();
++}
++
++export function fetchReport({ start, end } = {}) {
++  const params = new URLSearchParams();
++  if (start) params.set("start", start);
++  if (end) params.set("end", end);
++  const qs = params.toString();
++  return getJSON(`/api/report${qs ? `?${qs}` : ""}`);
++}
++
++export function fetchProviders() {
++  return getJSON("/api/providers");
++}
++
++export function fetchHealth() {
++  return getJSON("/api/health");
++}
+diff --git a/frontend/src/components/AlertBanner.jsx b/frontend/src/components/AlertBanner.jsx
+new file mode 100644
+index 0000000..d87a8bf
+--- /dev/null
++++ b/frontend/src/components/AlertBanner.jsx
+@@ -0,0 +1,13 @@
++export default function AlertBanner({ alerts }) {
++  if (!alerts || alerts.length === 0) return null;
++  return (
++    <>
++      <h2>⚠️ Connectivity alerts</h2>
++      {alerts.map((a, i) => (
++        <div className="alert" key={i}>
++          <b>{a.provider}</b> — {a.error}
++        </div>
++      ))}
++    </>
++  );
++}
+diff --git a/frontend/src/components/Controls.jsx b/frontend/src/components/Controls.jsx
+new file mode 100644
+index 0000000..5770edd
+--- /dev/null
++++ b/frontend/src/components/Controls.jsx
+@@ -0,0 +1,30 @@
++export default function Controls({ start, end, onStart, onEnd, onRun, loading, providers }) {
++  return (
++    <div className="controls">
++      <div className="field">
++        <label>Start</label>
++        <input type="date" value={start} onChange={(e) => onStart(e.target.value)} />
++      </div>
++      <div className="field">
++        <label>End</label>
++        <input type="date" value={end} onChange={(e) => onEnd(e.target.value)} />
++      </div>
++      <button className="run" onClick={onRun} disabled={loading}>
++        {loading ? "Running…" : "Run report"}
++      </button>
++      {providers && (
++        <div className="provider-status">
++          {providers.map((p) => (
++            <span
++              key={p.provider}
++              className={`chip ${p.configured ? "yes" : "no"}`}
++              title={p.configured ? "credentials present" : "no credentials"}
++            >
++              {p.provider}
++            </span>
++          ))}
++        </div>
++      )}
++    </div>
++  );
++}
+diff --git a/frontend/src/components/CostBarChart.jsx b/frontend/src/components/CostBarChart.jsx
+new file mode 100644
+index 0000000..d3b8222
+--- /dev/null
++++ b/frontend/src/components/CostBarChart.jsx
+@@ -0,0 +1,27 @@
++import { usd } from "../format.js";
++
++export default function CostBarChart({ items }) {
++  const top = (items || []).slice(0, 8);
++  if (top.length === 0) {
++    return <p className="sub">No usage cost recorded for this period.</p>;
++  }
++  const max = Math.max(...top.map((t) => t.cost_usd), 1) || 1;
++  return (
++    <div className="chart">
++      {top.map((t, i) => {
++        const pct = Math.max(2, Math.round((t.cost_usd / max) * 100));
++        return (
++          <div className="bar-row" key={i}>
++            <div className="name">
++              {t.provider} · {t.tool}
++            </div>
++            <div className="bar-track">
++              <div className="bar" style={{ width: `${pct}%` }} />
++            </div>
++            <div className="amt">{usd(t.cost_usd)}</div>
++          </div>
++        );
++      })}
++    </div>
++  );
++}
+diff --git a/frontend/src/components/DetailTable.jsx b/frontend/src/components/DetailTable.jsx
+new file mode 100644
+index 0000000..263ecc2
+--- /dev/null
++++ b/frontend/src/components/DetailTable.jsx
+@@ -0,0 +1,93 @@
++import { useMemo, useState } from "react";
++import { usd, num } from "../format.js";
++
++const COLUMNS = [
++  { key: "provider", label: "Provider", numeric: false },
++  { key: "tool", label: "Tool", numeric: false },
++  { key: "description", label: "Description", numeric: false },
++  { key: "input_tokens", label: "Input", numeric: true },
++  { key: "output_tokens", label: "Output", numeric: true },
++  { key: "cost_usd", label: "Cost", numeric: true },
++];
++
++export default function DetailTable({ tools }) {
++  const [sort, setSort] = useState({ key: "cost_usd", dir: "desc" });
++  const [filter, setFilter] = useState("");
++
++  const rows = useMemo(() => {
++    const q = filter.trim().toLowerCase();
++    const filtered = (tools || []).filter(
++      (t) =>
++        !q ||
++        t.tool.toLowerCase().includes(q) ||
++        t.provider.toLowerCase().includes(q)
++    );
++    const { key, dir } = sort;
++    const sign = dir === "asc" ? 1 : -1;
++    return [...filtered].sort((a, b) => {
++      const av = a[key];
++      const bv = b[key];
++      if (typeof av === "number" && typeof bv === "number") return (av - bv) * sign;
++      return String(av).localeCompare(String(bv)) * sign;
++    });
++  }, [tools, sort, filter]);
++
++  const onSort = (key) =>
++    setSort((s) =>
++      s.key === key ? { key, dir: s.dir === "asc" ? "desc" : "asc" } : { key, dir: "desc" }
++    );
++
++  return (
++    <>
++      <div className="table-toolbar">
++        <input
++          className="search"
++          placeholder="Filter by tool or provider…"
++          value={filter}
++          onChange={(e) => setFilter(e.target.value)}
++        />
++      </div>
++      <table>
++        <thead>
++          <tr>
++            {COLUMNS.map((c) => (
++              <th
++                key={c.key}
++                className={`sortable${c.numeric ? " num" : ""}`}
++                onClick={() => onSort(c.key)}
++              >
++                {c.label}
++                {sort.key === c.key ? (sort.dir === "asc" ? " ▲" : " ▼") : ""}
++              </th>
++            ))}
++            <th>Billing</th>
++          </tr>
++        </thead>
++        <tbody>
++          {rows.map((t, i) => (
++            <tr key={i}>
++              <td>{t.provider}</td>
++              <td>
++                <b>{t.tool}</b>
++              </td>
++              <td>{t.description}</td>
++              <td className="num">{num(t.input_tokens)}</td>
++              <td className="num">{num(t.output_tokens)}</td>
++              <td className="num">{usd(t.cost_usd)}</td>
++              <td>
++                <code>{t.billing}</code>
++              </td>
++            </tr>
++          ))}
++          {rows.length === 0 && (
++            <tr>
++              <td colSpan={7} className="sub">
++                No usage data for this period.
++              </td>
++            </tr>
++          )}
++        </tbody>
++      </table>
++    </>
++  );
++}
+diff --git a/frontend/src/components/DiscoveredTable.jsx b/frontend/src/components/DiscoveredTable.jsx
+new file mode 100644
+index 0000000..7688139
+--- /dev/null
++++ b/frontend/src/components/DiscoveredTable.jsx
+@@ -0,0 +1,34 @@
++export default function DiscoveredTable({ discovered }) {
++  if (!discovered || discovered.length === 0) return null;
++  return (
++    <>
++      <h2>
++        🔎 Discovered tools <span className="sub">(found locally)</span>
++      </h2>
++      <table>
++        <thead>
++          <tr>
++            <th>Tool</th>
++            <th>Evidence</th>
++            <th>Tracked?</th>
++          </tr>
++        </thead>
++        <tbody>
++          {discovered.map((t, i) => (
++            <tr key={i}>
++              <td>
++                <b>{t.name}</b>
++              </td>
++              <td>{t.evidence}</td>
++              <td>
++                <span className={`chip ${t.configured ? "yes" : "no"}`}>
++                  {t.configured ? "tracked" : "not tracked"}
++                </span>
++              </td>
++            </tr>
++          ))}
++        </tbody>
++      </table>
++    </>
++  );
++}
+diff --git a/frontend/src/components/SubscriptionsTable.jsx b/frontend/src/components/SubscriptionsTable.jsx
+new file mode 100644
+index 0000000..e9a378b
+--- /dev/null
++++ b/frontend/src/components/SubscriptionsTable.jsx
+@@ -0,0 +1,42 @@
++import { usd } from "../format.js";
++
++export default function SubscriptionsTable({ subscriptions }) {
++  if (!subscriptions || subscriptions.length === 0) return null;
++  return (
++    <>
++      <h2>
++        🧾 Subscriptions <span className="sub">(incl. cancelled)</span>
++      </h2>
++      <table>
++        <thead>
++          <tr>
++            <th>Tool</th>
++            <th>Status</th>
++            <th>Plan</th>
++            <th className="num">Monthly</th>
++            <th>Started</th>
++            <th>Cancelled</th>
++            <th>Notes</th>
++          </tr>
++        </thead>
++        <tbody>
++          {subscriptions.map((s, i) => (
++            <tr key={i} className={s.is_active ? "" : "cancelled-row"}>
++              <td>
++                <b>{s.name}</b>
++              </td>
++              <td>
++                <span className={`chip ${s.status.toLowerCase()}`}>{s.status}</span>
++              </td>
++              <td>{s.plan || "—"}</td>
++              <td className="num">{usd(s.monthly_usd)}</td>
++              <td>{s.started || "—"}</td>
++              <td>{s.cancelled_on || "—"}</td>
++              <td className="sub">{s.notes || ""}</td>
++            </tr>
++          ))}
++        </tbody>
++      </table>
++    </>
++  );
++}
+diff --git a/frontend/src/components/SummaryCards.jsx b/frontend/src/components/SummaryCards.jsx
+new file mode 100644
+index 0000000..5ee6684
+--- /dev/null
++++ b/frontend/src/components/SummaryCards.jsx
+@@ -0,0 +1,21 @@
++import { usd, num } from "../format.js";
++
++export default function SummaryCards({ summary }) {
++  const cards = [
++    { label: "Total tokens", value: num(summary.usage_tokens) },
++    { label: "Usage cost", value: usd(summary.usage_cost_usd), cost: true },
++    { label: "Subscriptions /mo", value: usd(summary.subscriptions_monthly_usd), cost: true },
++    { label: "Grand total", value: usd(summary.grand_total_usd), cost: true },
++    { label: "Untracked tools", value: num(summary.untracked_tools) },
++  ];
++  return (
++    <div className="cards">
++      {cards.map((c) => (
++        <div className="card" key={c.label}>
++          <div className="label">{c.label}</div>
++          <div className={`value${c.cost ? " cost" : ""}`}>{c.value}</div>
++        </div>
++      ))}
++    </div>
++  );
++}
+diff --git a/frontend/src/format.js b/frontend/src/format.js
+new file mode 100644
+index 0000000..2d85604
+--- /dev/null
++++ b/frontend/src/format.js
+@@ -0,0 +1,7 @@
++export const usd = (v) =>
++  v === null || v === undefined ? "—" : `$${Number(v).toLocaleString("en-US", {
++    minimumFractionDigits: 2,
++    maximumFractionDigits: 2,
++  })}`;
++
++export const num = (v) => Number(v || 0).toLocaleString("en-US");
+diff --git a/frontend/src/main.jsx b/frontend/src/main.jsx
+new file mode 100644
+index 0000000..4ecd9cf
+--- /dev/null
++++ b/frontend/src/main.jsx
+@@ -0,0 +1,10 @@
++import React from "react";
++import { createRoot } from "react-dom/client";
++import App from "./App.jsx";
++import "./styles.css";
++
++createRoot(document.getElementById("root")).render(
++  <React.StrictMode>
++    <App />
++  </React.StrictMode>
++);
+diff --git a/frontend/src/styles.css b/frontend/src/styles.css
+new file mode 100644
+index 0000000..d44b2d3
+--- /dev/null
++++ b/frontend/src/styles.css
+@@ -0,0 +1,294 @@
++:root {
++  --bg: #0f1221;
++  --card: #1a1f37;
++  --ink: #e9ecf5;
++  --muted: #9aa3c0;
++  --line: #2a3155;
++  --accent: #6c8cff;
++  --good: #34d399;
++  --warn: #fbbf24;
++  --bad: #f87171;
++  --chip: #252b4a;
++}
++
++* {
++  box-sizing: border-box;
++}
++
++body {
++  margin: 0;
++  background: linear-gradient(160deg, #0c0f1d, #141831);
++  color: var(--ink);
++  font-family: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
++  line-height: 1.5;
++  min-height: 100vh;
++}
++
++.wrap {
++  max-width: 1040px;
++  margin: 0 auto;
++  padding: 32px 20px 64px;
++}
++
++h1 {
++  font-size: 26px;
++  margin: 0 0 4px;
++}
++
++.sub {
++  color: var(--muted);
++  margin: 0 0 24px;
++}
++
++h2 {
++  font-size: 18px;
++  margin: 32px 0 12px;
++  display: flex;
++  align-items: center;
++  gap: 8px;
++}
++
++/* Controls --------------------------------------------------------------- */
++.controls {
++  display: flex;
++  align-items: flex-end;
++  gap: 14px;
++  flex-wrap: wrap;
++  background: var(--card);
++  border: 1px solid var(--line);
++  border-radius: 14px;
++  padding: 16px 18px;
++  margin-bottom: 20px;
++}
++
++.field {
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++}
++
++.field label {
++  color: var(--muted);
++  font-size: 11px;
++  text-transform: uppercase;
++  letter-spacing: 0.06em;
++}
++
++.field input,
++.search {
++  background: #0f1430;
++  border: 1px solid var(--line);
++  color: var(--ink);
++  border-radius: 8px;
++  padding: 8px 10px;
++  font-size: 14px;
++  color-scheme: dark;
++}
++
++.run {
++  background: linear-gradient(90deg, var(--accent), #9b7bff);
++  color: white;
++  border: none;
++  border-radius: 8px;
++  padding: 9px 18px;
++  font-size: 14px;
++  font-weight: 600;
++  cursor: pointer;
++}
++
++.run:disabled {
++  opacity: 0.6;
++  cursor: default;
++}
++
++.provider-status {
++  display: flex;
++  gap: 6px;
++  margin-left: auto;
++  align-items: center;
++}
++
++/* Cards ------------------------------------------------------------------ */
++.cards {
++  display: grid;
++  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
++  gap: 14px;
++}
++
++.card {
++  background: var(--card);
++  border: 1px solid var(--line);
++  border-radius: 14px;
++  padding: 16px 18px;
++}
++
++.card .label {
++  color: var(--muted);
++  font-size: 12px;
++  text-transform: uppercase;
++  letter-spacing: 0.06em;
++}
++
++.card .value {
++  font-size: 26px;
++  font-weight: 700;
++  margin-top: 6px;
++}
++
++.card .value.cost {
++  color: var(--good);
++}
++
++/* Alerts ----------------------------------------------------------------- */
++.alert {
++  background: rgba(248, 113, 113, 0.12);
++  border: 1px solid rgba(248, 113, 113, 0.5);
++  border-radius: 12px;
++  padding: 12px 16px;
++  margin: 16px 0;
++}
++
++.alert b {
++  color: var(--bad);
++}
++
++/* Tables ----------------------------------------------------------------- */
++table {
++  width: 100%;
++  border-collapse: collapse;
++  background: var(--card);
++  border: 1px solid var(--line);
++  border-radius: 12px;
++  overflow: hidden;
++  font-size: 14px;
++}
++
++th,
++td {
++  padding: 10px 12px;
++  text-align: left;
++  border-bottom: 1px solid var(--line);
++}
++
++th {
++  background: #212747;
++  color: var(--muted);
++  font-weight: 600;
++  text-transform: uppercase;
++  font-size: 11px;
++  letter-spacing: 0.05em;
++}
++
++th.sortable {
++  cursor: pointer;
++  user-select: none;
++}
++
++th.sortable:hover {
++  color: var(--ink);
++}
++
++tr:last-child td {
++  border-bottom: none;
++}
++
++td.num,
++th.num {
++  text-align: right;
++  font-variant-numeric: tabular-nums;
++}
++
++.table-toolbar {
++  margin-bottom: 10px;
++}
++
++.search {
++  width: 100%;
++  max-width: 320px;
++}
++
++/* Bar chart -------------------------------------------------------------- */
++.bar-row {
++  display: grid;
++  grid-template-columns: 200px 1fr 90px;
++  gap: 10px;
++  align-items: center;
++  margin: 6px 0;
++}
++
++.bar-row .name {
++  color: var(--muted);
++  font-size: 13px;
++  white-space: nowrap;
++  overflow: hidden;
++  text-overflow: ellipsis;
++}
++
++.bar-track {
++  background: #0f1430;
++  border-radius: 7px;
++  overflow: hidden;
++}
++
++.bar {
++  height: 14px;
++  border-radius: 7px;
++  background: linear-gradient(90deg, var(--accent), #9b7bff);
++  transition: width 0.3s ease;
++}
++
++.bar-row .amt {
++  text-align: right;
++  font-variant-numeric: tabular-nums;
++  font-size: 13px;
++}
++
++/* Chips ------------------------------------------------------------------ */
++.chip {
++  display: inline-block;
++  padding: 2px 9px;
++  border-radius: 999px;
++  font-size: 12px;
++  font-weight: 600;
++}
++
++.chip.active,
++.chip.yes {
++  background: rgba(52, 211, 153, 0.15);
++  color: var(--good);
++}
++
++.chip.cancelled {
++  background: rgba(248, 113, 113, 0.15);
++  color: var(--bad);
++}
++
++.chip.trial {
++  background: rgba(251, 191, 36, 0.15);
++  color: var(--warn);
++}
++
++.chip.no {
++  background: rgba(154, 163, 192, 0.18);
++  color: var(--muted);
++}
++
++.cancelled-row td {
++  opacity: 0.62;
++}
++
++/* Footer ----------------------------------------------------------------- */
++.foot {
++  color: var(--muted);
++  font-size: 12px;
++  margin-top: 32px;
++  border-top: 1px solid var(--line);
++  padding-top: 14px;
++}
++
++code {
++  background: var(--chip);
++  padding: 1px 6px;
++  border-radius: 6px;
++  font-size: 12px;
++}
+diff --git a/frontend/vite.config.js b/frontend/vite.config.js
+new file mode 100644
+index 0000000..b2c4cc9
+--- /dev/null
++++ b/frontend/vite.config.js
+@@ -0,0 +1,17 @@
++import { defineConfig } from "vite";
++import react from "@vitejs/plugin-react";
++
++// During `npm run dev`, proxy API calls to the FastAPI backend on :8000 so the
++// frontend can use same-origin "/api/..." paths in both dev and production.
++export default defineConfig({
++  plugins: [react()],
++  server: {
++    port: 5173,
++    proxy: {
++      "/api": "http://127.0.0.1:8000",
++    },
++  },
++  build: {
++    outDir: "dist",
++  },
++});
+diff --git a/pyproject.toml b/pyproject.toml
+new file mode 100644
+index 0000000..f47c716
+--- /dev/null
++++ b/pyproject.toml
+@@ -0,0 +1,23 @@
++[project]
++name = "consumption-agent"
++version = "0.1.0"
++description = "Track AI tool token consumption and cost; monthly usage + billing reports."
++requires-python = ">=3.10"
++dependencies = [
++    "httpx>=0.27",
++    "pyyaml>=6.0",
++    "python-dotenv>=1.0",
++    "jinja2>=3.1",
++    "click>=8.1",
++    "fastapi>=0.110",
++    "uvicorn[standard]>=0.27",
++]
++
++[project.optional-dependencies]
++dev = ["pytest>=8.0"]
++
++[project.scripts]
++consumption-agent = "consumption_agent.cli:cli"
++
++[tool.pytest.ini_options]
++testpaths = ["tests"]
+diff --git a/requirements.txt b/requirements.txt
+new file mode 100644
+index 0000000..bed28af
+--- /dev/null
++++ b/requirements.txt
+@@ -0,0 +1,7 @@
++httpx>=0.27
++pyyaml>=6.0
++python-dotenv>=1.0
++jinja2>=3.1
++click>=8.1
++fastapi>=0.110
++uvicorn[standard]>=0.27
+diff --git a/scripts/sample_report.py b/scripts/sample_report.py
+new file mode 100644
+index 0000000..59d7650
+--- /dev/null
++++ b/scripts/sample_report.py
+@@ -0,0 +1,136 @@
++"""Generate a sample report with mock data — no API keys required.
++
++Usage:  python scripts/sample_report.py
++Outputs reports/sample_report.md and .html
++"""
++from __future__ import annotations
++
++import random
++import sys
++from datetime import date, timedelta
++from pathlib import Path
++
++# Allow running as `python scripts/sample_report.py` without installing.
++sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
++
++from consumption_agent.models import (
++    DiscoveredTool,
++    ProviderResult,
++    Subscription,
++    UsageRecord,
++)
++from consumption_agent.report import build_html, build_markdown
++
++START = date(2026, 6, 1)
++END = date(2026, 6, 30)
++
++# (model, description, approx $/Mtok in, approx $/Mtok out)
++ANTHROPIC_MODELS = [
++    ("claude-opus-4", "Anthropic Claude model: claude-opus-4 (deep coding/agentic)", 15.0, 75.0),
++    ("claude-sonnet-4", "Anthropic Claude model: claude-sonnet-4 (general dev)", 3.0, 15.0),
++    ("claude-haiku-4", "Anthropic Claude model: claude-haiku-4 (fast/cheap tasks)", 0.8, 4.0),
++]
++OPENAI_MODELS = [
++    ("gpt-5-codex", "OpenAI model: gpt-5-codex (Codex CLI coding agent)", 2.5, 10.0),
++    ("gpt-5", "OpenAI model: gpt-5 (general)", 1.25, 10.0),
++    ("o4-mini", "OpenAI model: o4-mini (cheap reasoning)", 0.55, 2.2),
++]
++
++
++def _make_records(provider, models, source, seed):
++    rng = random.Random(seed)
++    records = []
++    day = START
++    while day <= END:
++        # Not every model used every day.
++        for model, desc, in_rate, out_rate in models:
++            if rng.random() < 0.55:
++                day = day  # noqa: keep readable
++                continue
++            inp = rng.randint(20_000, 800_000)
++            out = rng.randint(5_000, 250_000)
++            cost = inp / 1_000_000 * in_rate + out / 1_000_000 * out_rate
++            records.append(
++                UsageRecord(
++                    provider=provider,
++                    tool=model,
++                    description=desc,
++                    day=day,
++                    input_tokens=inp,
++                    output_tokens=out,
++                    cost_usd=round(cost, 4),
++                    billing={"source": source, "currency": "USD",
++                             "account": f"{provider}-org-001"},
++                )
++            )
++        day += timedelta(days=1)
++    return records
++
++
++def main():
++    anthropic = ProviderResult(
++        "anthropic", ok=True,
++        records=_make_records("anthropic", ANTHROPIC_MODELS, "anthropic_cost_report", 11),
++    )
++    openai = ProviderResult(
++        "openai", ok=True,
++        records=_make_records("openai", OPENAI_MODELS, "openai_costs_api", 22),
++    )
++    # GitHub Copilot bills per seat (not tokens); metrics API reports
++    # seats/requests, so we record cost with zero tokens.
++    copilot_seats = 5
++    copilot = ProviderResult(
++        "github_copilot", ok=True,
++        records=[
++            UsageRecord(
++                provider="github_copilot",
++                tool="copilot-business",
++                description=f"GitHub Copilot Business — {copilot_seats} active seats "
++                            "($19/seat/mo; seat-based, no token usage)",
++                day=END,
++                input_tokens=0,
++                output_tokens=0,
++                cost_usd=round(copilot_seats * 19.0, 2),
++                billing={"source": "github_copilot_metrics_api", "currency": "USD",
++                         "account": "github-org-001", "seats": copilot_seats},
++            )
++        ],
++    )
++
++    discovered = [
++        DiscoveredTool("Anthropic / Claude", "env var ANTHROPIC_ADMIN_KEY", True),
++        DiscoveredTool("OpenAI / Codex / GPT", "env var OPENAI_ADMIN_KEY", True),
++        DiscoveredTool("Genspark", "config ~/.config/genspark; CLI `genspark`", False),
++        DiscoveredTool("Cursor", "config ~/.cursor", False),
++        DiscoveredTool("Google Gemini", "env var GEMINI_API_KEY", False),
++        DiscoveredTool("Perplexity", "env var PERPLEXITY_API_KEY", False),
++        DiscoveredTool("Ollama", "config ~/.ollama; CLI `ollama`", False),
++    ]
++
++    subscriptions = [
++        Subscription("Claude Pro / Anthropic API", "active", "API + Pro", 20.0, "2026-03-01"),
++        Subscription("ChatGPT Plus / OpenAI API", "active", "Plus + API", 20.0, "2026-02-15"),
++        Subscription("Genspark", "active", "Plus", 24.99, "2026-05-10",
++                     notes="AI super-agent — no usage API, tracked as subscription."),
++        Subscription("Perplexity Pro", "trial", "Pro trial", 0.0, "2026-06-05",
++                     notes="Trial ends 2026-07-05."),
++        Subscription("Cursor", "cancelled", "Pro", 20.0, "2026-01-05",
++                     cancelled_on="2026-05-20", notes="Switched to Claude Code."),
++        Subscription("Midjourney", "cancelled", "Standard", 30.0, "2025-11-01",
++                     cancelled_on="2026-04-30", notes="No longer needed."),
++    ]
++
++    results = [anthropic, openai, copilot]
++    md = build_markdown(START, END, results, discovered, subscriptions)
++    html = build_html(START, END, results, discovered, subscriptions)
++
++    out = Path(__file__).resolve().parent.parent / "reports"
++    out.mkdir(exist_ok=True)
++    (out / "sample_report.md").write_text(md)
++    (out / "sample_report.html").write_text(html)
++    print(md)
++    print(f"\n[written] reports/sample_report.md and reports/sample_report.html")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/test_api.py b/tests/test_api.py
+new file mode 100644
+index 0000000..c39311d
+--- /dev/null
++++ b/tests/test_api.py
+@@ -0,0 +1,97 @@
++"""Tests for the web API and the JSON data layer."""
++from __future__ import annotations
++
++from datetime import date
++
++import pytest
++from fastapi.testclient import TestClient
++
++from consumption_agent import api, service
++from consumption_agent.models import (
++    DiscoveredTool,
++    ProviderResult,
++    Subscription,
++    UsageRecord,
++)
++from consumption_agent.report import build_data
++
++START = date(2026, 6, 1)
++END = date(2026, 6, 30)
++
++
++def _sample_results():
++    rec = UsageRecord(
++        provider="anthropic",
++        tool="claude-opus-4",
++        description="deep coding",
++        day=START,
++        input_tokens=1000,
++        output_tokens=200,
++        cost_usd=12.5,
++        billing={"source": "anthropic_cost_report"},
++    )
++    ok = ProviderResult("anthropic", ok=True, records=[rec])
++    failed = ProviderResult("github_copilot", ok=False, error="403 Forbidden")
++    return [ok, failed]
++
++
++def test_build_data_shape_and_totals():
++    results = _sample_results()
++    discovered = [DiscoveredTool("Gemini", "env GEMINI_API_KEY", False)]
++    subs = [Subscription("Claude Pro", "active", "Pro", 20.0, "2026-03-01")]
++
++    data = build_data(START, END, results, discovered, subs)
++
++    assert data["window"] == {"start": "2026-06-01", "end": "2026-06-30"}
++    assert data["summary"]["usage_tokens"] == 1200
++    assert data["summary"]["usage_cost_usd"] == 12.5
++    assert data["summary"]["subscriptions_monthly_usd"] == 20.0
++    assert data["summary"]["grand_total_usd"] == 32.5
++    assert data["summary"]["untracked_tools"] == 1
++    # Failed provider surfaces as an alert, not in the rollup.
++    assert data["alerts"] == [{"provider": "github_copilot", "error": "403 Forbidden"}]
++    assert data["tools"][0]["tool"] == "claude-opus-4"
++    assert data["cost_by_tool"][0]["cost_usd"] == 12.5
++
++
++@pytest.fixture
++def client(monkeypatch):
++    # Don't hit real provider APIs in tests.
++    monkeypatch.setattr(
++        service,
++        "run_report",
++        lambda s, e: build_data(
++            s, e, _sample_results(), [DiscoveredTool("Gemini", "env", False)], []
++        ),
++    )
++    return TestClient(api.app)
++
++
++def test_health(client):
++    r = client.get("/api/health")
++    assert r.status_code == 200
++    assert r.json()["status"] == "ok"
++
++
++def test_providers(client):
++    r = client.get("/api/providers")
++    assert r.status_code == 200
++    names = {p["provider"] for p in r.json()["providers"]}
++    assert {"anthropic", "openai"} <= names
++
++
++def test_report_ok(client):
++    r = client.get("/api/report?start=2026-06-01&end=2026-06-30")
++    assert r.status_code == 200
++    body = r.json()
++    assert body["summary"]["usage_tokens"] == 1200
++    assert body["alerts"][0]["provider"] == "github_copilot"
++
++
++def test_report_bad_date(client):
++    assert client.get("/api/report?start=not-a-date").status_code == 422
++
++
++def test_report_end_before_start(client):
++    r = client.get("/api/report?start=2026-06-30&end=2026-06-01")
++    assert r.status_code == 422
+diff --git a/tests/test_fixes.py b/tests/test_fixes.py
+new file mode 100644
+index 0000000..5389705
+--- /dev/null
++++ b/tests/test_fixes.py
+@@ -0,0 +1,161 @@
++"""Regression tests for the adversarial-review fixes."""
++from __future__ import annotations
++
++from datetime import date
++from pathlib import Path
++
++import httpx
++import pytest
++
++from consumption_agent.api import safe_static_path
++from consumption_agent.models import UsageRecord
++from consumption_agent.providers.base import (
++    MAX_PAGES,
++    PaginationError,
++    distribute_costs,
++    paginate,
++)
++from consumption_agent.report import _status_class, build_html
++from consumption_agent.service import previous_month_window
++
++
++# --- P1-2: SPA path traversal -------------------------------------------- #
++def test_safe_static_path_allows_real_file(tmp_path: Path):
++    (tmp_path / "index.html").write_text("ok")
++    assert safe_static_path(tmp_path, "index.html") == (tmp_path / "index.html").resolve()
++
++
++def test_safe_static_path_blocks_traversal(tmp_path: Path):
++    base = tmp_path / "dist"
++    base.mkdir()
++    (tmp_path / "secret.env").write_text("SECRET=1")
++    assert safe_static_path(base, "../secret.env") is None
++    assert safe_static_path(base, "../../etc/passwd") is None
++    assert safe_static_path(base, "nope.js") is None
++
++
++# --- P2-6: status class injection ---------------------------------------- #
++def test_status_class_whitelist():
++    assert _status_class("active") == "active"
++    assert _status_class("ACTIVE") == "active"
++    assert _status_class("weird' onclick='alert(1)") == "no"
++
++
++def test_build_html_no_class_breakout():
++    from consumption_agent.models import Subscription
++
++    subs = [Subscription("Evil", "x' onclick='alert(1)", "Pro", 1.0, "2026-01-01")]
++    html = build_html(date(2026, 6, 1), date(2026, 6, 30), [], [], subs)
++    assert "onclick" not in html.split("Notes")[0]  # not injected via class attr
++    assert "class='chip no'" in html
++
++
++# --- P1-4: cost allocation / unallocated --------------------------------- #
++def test_distribute_costs_by_token_share():
++    day = date(2026, 6, 1)
++    usage = {
++        (day, "a"): UsageRecord("openai", "a", "", day, input_tokens=100, output_tokens=0),
++        (day, "b"): UsageRecord("openai", "b", "", day, input_tokens=300, output_tokens=0),
++    }
++    distribute_costs("openai", usage, {day: 8.0}, "openai_costs_api")
++    assert usage[(day, "a")].cost_usd == pytest.approx(2.0)
++    assert usage[(day, "b")].cost_usd == pytest.approx(6.0)
++
++
++def test_distribute_costs_keeps_unallocated_when_no_tokens():
++    day = date(2026, 6, 1)
++    usage: dict = {}  # cost with no token rows at all
++    distribute_costs("openai", usage, {day: 5.0}, "openai_costs_api")
++    total = sum(r.cost_usd or 0.0 for r in usage.values())
++    assert total == pytest.approx(5.0)  # spend not dropped
++    assert any(r.tool == "unallocated" for r in usage.values())
++
++
++def test_distribute_costs_zero_token_records_not_dropped():
++    day = date(2026, 6, 1)
++    usage = {(day, "x"): UsageRecord("openai", "x", "", day)}  # zero tokens
++    distribute_costs("openai", usage, {day: 3.0}, "openai_costs_api")
++    assert sum(r.cost_usd or 0.0 for r in usage.values()) == pytest.approx(3.0)
++
++
++# --- P2-5: pagination guard ---------------------------------------------- #
++def test_paginate_raises_on_repeated_page():
++    def handler(request):
++        # Always claims more, with the same next_page token → would loop forever.
++        return httpx.Response(200, json={"data": [{"n": 1}], "has_more": True,
++                                         "next_page": "SAME"})
++
++    client = httpx.Client(transport=httpx.MockTransport(handler))
++    with pytest.raises(PaginationError):
++        list(paginate(client, "http://x/usage", {}, {}, max_pages=MAX_PAGES))
++
++
++def test_paginate_terminates_normally():
++    pages = [
++        {"data": [{"n": 1}], "has_more": True, "next_page": "p2"},
++        {"data": [{"n": 2}], "has_more": False},
++    ]
++    state = {"i": 0}
++
++    def handler(request):
++        body = pages[state["i"]]
++        state["i"] += 1
++        return httpx.Response(200, json=body)
++
++    client = httpx.Client(transport=httpx.MockTransport(handler))
++    buckets = list(paginate(client, "http://x/usage", {}, {}))
++    assert [b["n"] for b in buckets] == [1, 2]
++
++
++# --- P1-3: previous-month window ----------------------------------------- #
++def test_previous_month_window_basic():
++    assert previous_month_window(date(2026, 8, 1)) == (date(2026, 7, 1), date(2026, 7, 31))
++    # 31-day month boundary: a run on Sep 1 covers all of August.
++    assert previous_month_window(date(2026, 9, 1)) == (date(2026, 8, 1), date(2026, 8, 31))
++    # February (post-epoch year, so the epoch clamp doesn't apply).
++    assert previous_month_window(date(2027, 3, 1)) == (date(2027, 2, 1), date(2027, 2, 28))
++
++
++# --- P1-1 (defense in depth): CLI rejects malformed dates ---------------- #
++def test_cli_rejects_bad_date():
++    from click.testing import CliRunner
++
++    from consumption_agent.cli import cli
++
++    result = CliRunner().invoke(cli, ["report", "--start", "$(whoami)", "--no-send"])
++    assert result.exit_code != 0
++    assert "not a valid date" in result.output
++
++
++# --- Round 3 P3: unknown /api/* paths 404 (not SPA fallback) ------------- #
++def test_api_unknown_path_404s():
++    from fastapi.testclient import TestClient
++
++    from consumption_agent import api as api_module
++
++    client = TestClient(api_module.app)
++    # Must 404 (never fall through to the SPA index.html with a 200).
++    r = client.get("/api/typo")
++    assert r.status_code == 404
++    assert "<div id" not in r.text
++    assert client.get("/api/health").status_code == 200
++
++    # When the SPA is built, a non-API route still serves the shell.
++    if api_module._FRONTEND_DIST.exists():  # noqa: SLF001
++        spa = client.get("/dashboard")
++        assert spa.status_code == 200 and "root" in spa.text
++
++
++# --- Round 3 P3: a single dispatch input is allowed --------------------- #
++def test_cli_accepts_start_only(tmp_path, monkeypatch):
++    from click.testing import CliRunner
++
++    import consumption_agent.cli as cli_module
++
++    monkeypatch.setattr(cli_module, "_REPORTS_DIR", tmp_path)
++    result = CliRunner().invoke(
++        cli_module.cli, ["report", "--start", "2026-06-05", "--no-send"]
++    )
++    assert result.exit_code == 0, result.output
++    assert "Reporting window: 2026-06-05" in result.output
++
+diff --git a/tests/test_report.py b/tests/test_report.py
+new file mode 100644
+index 0000000..a95309a
+--- /dev/null
++++ b/tests/test_report.py
+@@ -0,0 +1,67 @@
++from datetime import date
++
++from consumption_agent.models import (
++    DiscoveredTool,
++    ProviderResult,
++    Subscription,
++    UsageRecord,
++)
++from consumption_agent.report import build_html, build_markdown
++
++
++def _sample_results():
++    rec = UsageRecord(
++        provider="anthropic",
++        tool="claude-opus-4",
++        description="Anthropic Claude model: claude-opus-4",
++        day=date(2026, 6, 1),
++        input_tokens=1000,
++        output_tokens=500,
++        cost_usd=0.42,
++        billing={"source": "anthropic_cost_report", "currency": "USD"},
++    )
++    ok = ProviderResult("anthropic", ok=True, records=[rec])
++    bad = ProviderResult("openai", ok=False, error="401 Unauthorized")
++    return [ok, bad]
++
++
++def test_totals():
++    ok, bad = _sample_results()
++    assert ok.total_tokens == 1500
++    assert round(ok.total_cost_usd, 2) == 0.42
++    assert bad.total_tokens == 0
++
++
++def _subs():
++    return [
++        Subscription("Genspark", "active", "Plus", 24.99, "2026-05-10"),
++        Subscription("Cursor", "cancelled", "Pro", 20.0, "2026-01-05",
++                     cancelled_on="2026-05-20"),
++    ]
++
++
++def test_markdown_has_sections_and_alert():
++    results = _sample_results()
++    discovered = [DiscoveredTool("Cursor", "config ~/.cursor", False)]
++    md = build_markdown(date(2026, 6, 1), date(2026, 6, 30), results, discovered, _subs())
++    assert "AI Consumption Report" in md
++    assert "Connectivity alerts" in md          # openai failed
++    assert "401 Unauthorized" in md
++    assert "claude-opus-4" in md
++    assert "1,000 / 500" in md
++    assert "Discovered tools" in md
++    assert "Subscriptions" in md
++    assert "Genspark" in md
++    assert "cancelled" in md                     # Cursor cancelled
++
++
++def test_html_dashboard_renders():
++    results = _sample_results()
++    discovered = [DiscoveredTool("Genspark", "CLI `genspark`", False)]
++    html = build_html(date(2026, 6, 1), date(2026, 6, 30), results, discovered, _subs())
++    assert "<!doctype html>" in html
++    assert "AI Consumption Report" in html
++    assert "Cost by tool" in html                # chart section
++    assert "chip cancelled" in html              # cancelled styling applied
++    assert "Genspark" in html
++    assert "401 Unauthorized" in html            # alert surfaced in UI
