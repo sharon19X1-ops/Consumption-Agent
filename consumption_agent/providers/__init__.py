@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from consumption_agent.providers.anthropic import AnthropicProvider
+from consumption_agent.providers.gemini import GeminiProvider
 from consumption_agent.providers.openai import OpenAIProvider
 from consumption_agent.providers.base import Provider
 
@@ -9,6 +10,7 @@ from consumption_agent.providers.base import Provider
 ALL_PROVIDERS: dict[str, type[Provider]] = {
     "anthropic": AnthropicProvider,
     "openai": OpenAIProvider,
+    "gemini": GeminiProvider,
 }
 
 

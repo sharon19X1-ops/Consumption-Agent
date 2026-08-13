@@ -38,6 +38,7 @@ programmatic **admin usage/cost API**:
 |---------------------|:----------:|:--------:|----------|
 | Anthropic (Claude)  | ✅ | ✅ | Admin Usage + Cost Report API (`sk-ant-admin…` key) |
 | OpenAI (Codex/GPT)  | ✅ | ✅ | Org Usage + Costs API (admin key) |
+| Google Gemini       | ⚠️ varies  | ⚠️ | Generative Language usage endpoint, or Vertex billing via a configurable URL (`GEMINI_USAGE_URL`) |
 | GitHub Copilot      | ⚠️ partial | ❌ | Org/enterprise metrics API (requests/seats, not tokens) |
 | Cursor / Windsurf   | ⚠️ varies  | ⚠️ | Team admin API where offered; otherwise subscription-only |
 
@@ -113,6 +114,30 @@ relevant keys are configured in `.env`; otherwise providers surface as
 connectivity alerts. `frontend/node_modules/` and `frontend/dist/` are
 git-ignored — build them as part of deploy.
 
+**Frontend tests** (Vitest + Testing Library, jsdom):
+
+```bash
+cd frontend && npm install
+npm test          # watch mode
+npm run test:run  # single run (CI)
+```
+
+---
+
+## CSV export
+
+Every report is also written as CSV (`reports/report_<start>_<end>.csv`) for
+spreadsheet import, alongside the Markdown and HTML. The dashboard has a
+**Download CSV** button, and the API serves it directly:
+
+```bash
+curl -L "http://127.0.0.1:8000/api/report.csv?start=2026-06-01&end=2026-06-30" -o usage.csv
+```
+
+The CSV is derived from the same `report.build_data` snapshot as every other
+artifact, so the numbers always match; a trailing `TOTAL` row reconciles with
+the summary.
+
 ---
 
 ## Credentials needed
@@ -123,6 +148,8 @@ Set these in `.env` (never commit it — it's git-ignored):
 |----------|---------|
 | `ANTHROPIC_ADMIN_KEY` | Anthropic Admin API key (`sk-ant-admin…`). Org **Settings → Admin keys**. |
 | `OPENAI_ADMIN_KEY`    | OpenAI admin/org key with usage scope. |
+| `GEMINI_ADMIN_KEY` / `GOOGLE_API_KEY` | Google Gemini credential (sent as `x-goog-api-key`). |
+| `GEMINI_USAGE_URL`    | (optional) Override the Gemini usage endpoint (e.g. a Vertex/BigQuery billing proxy). |
 | `GITHUB_TOKEN`        | (optional) For Copilot metrics. |
 | `REPORT_EMAIL_TO`     | Where to send the report. |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` | Email delivery (or use SendGrid). |

@@ -11,7 +11,7 @@ from consumption_agent.config import load_config, load_subscriptions, mask, env
 from consumption_agent.delivery import deliver
 from consumption_agent.discovery import discover as discover_tools
 from consumption_agent.providers import ALL_PROVIDERS, build_enabled
-from consumption_agent.report import build_html, build_markdown
+from consumption_agent.report import build_csv, build_data, build_html, build_markdown
 
 _EPOCH = datetime.strptime(REPORTING_EPOCH, "%Y-%m-%d").date()
 _REPORTS_DIR = Path(__file__).resolve().parent.parent / "reports"
@@ -72,14 +72,17 @@ def report(start, end, last_month, no_send):
     discovered = discover_tools(configured)
     subscriptions = load_subscriptions(config)
 
+    data = build_data(start_d, end_d, results, discovered, subscriptions)
     md = build_markdown(start_d, end_d, results, discovered, subscriptions)
     html = build_html(start_d, end_d, results, discovered, subscriptions)
+    csv_text = build_csv(data)
 
     _REPORTS_DIR.mkdir(exist_ok=True)
     stamp = f"{start_d}_{end_d}"
     (_REPORTS_DIR / f"report_{stamp}.md").write_text(md)
     (_REPORTS_DIR / f"report_{stamp}.html").write_text(html)
-    click.echo(f"Saved reports/report_{stamp}.md")
+    (_REPORTS_DIR / f"report_{stamp}.csv").write_text(csv_text)
+    click.echo(f"Saved reports/report_{stamp}.md, .html, .csv")
 
     if no_send:
         return

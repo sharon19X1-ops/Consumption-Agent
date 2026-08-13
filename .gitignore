@@ -5,6 +5,7 @@ config/config.yaml
 # Reports output
 reports/*.md
 reports/*.html
+reports/*.csv
 !reports/.gitkeep
 
 # Python
