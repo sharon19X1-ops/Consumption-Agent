@@ -101,6 +101,22 @@ h2 {
   cursor: default;
 }
 
+.csv-link {
+  align-self: center;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 14px;
+}
+
+.csv-link:hover {
+  color: var(--ink);
+  border-color: var(--accent);
+}
+
 .provider-status {
   display: flex;
   gap: 6px;

@@ -1,3 +1,11 @@
+export function csvHref(start, end) {
+  const params = new URLSearchParams();
+  if (start) params.set("start", start);
+  if (end) params.set("end", end);
+  const qs = params.toString();
+  return `/api/report.csv${qs ? `?${qs}` : ""}`;
+}
+
 export default function Controls({ start, end, onStart, onEnd, onRun, loading, providers }) {
   return (
     <div className="controls">
@@ -12,6 +20,9 @@ export default function Controls({ start, end, onStart, onEnd, onRun, loading, p
       <button className="run" onClick={onRun} disabled={loading}>
         {loading ? "Running…" : "Run report"}
       </button>
+      <a className="csv-link" href={csvHref(start, end)}>
+        Download CSV
+      </a>
       {providers && (
         <div className="provider-status">
           {providers.map((p) => (

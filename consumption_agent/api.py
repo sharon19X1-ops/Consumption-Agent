@@ -15,11 +15,12 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from consumption_agent import __version__
 from consumption_agent import service
+from consumption_agent.report import build_csv
 
 _FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 
@@ -78,6 +79,26 @@ def report(
     if end_d < start_d:
         raise HTTPException(status_code=422, detail="end must be on or after start")
     return service.run_report(start_d, end_d)
+
+
+@app.get("/api/report.csv")
+def report_csv(
+    start: str | None = Query(None, description="YYYY-MM-DD"),
+    end: str | None = Query(None, description="YYYY-MM-DD"),
+) -> Response:
+    """The per-tool detail as a downloadable CSV (same data as /api/report)."""
+    default_start, default_end = service.default_window()
+    start_d = service.clamp_epoch(_parse(start, default_start))
+    end_d = _parse(end, default_end)
+    if end_d < start_d:
+        raise HTTPException(status_code=422, detail="end must be on or after start")
+    data = service.run_report(start_d, end_d)
+    filename = f"consumption_{start_d}_{end_d}.csv"
+    return Response(
+        content=build_csv(data),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 # --------------------------------------------------------------------------- #

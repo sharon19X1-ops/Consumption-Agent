@@ -6,7 +6,9 @@ Produces two artifacts:
 """
 from __future__ import annotations
 
+import csv
 import html
+import io
 from collections import defaultdict
 from datetime import date
 
@@ -123,6 +125,47 @@ def build_data(
             for t in discovered
         ],
     }
+
+
+# --------------------------------------------------------------------------- #
+# CSV (spreadsheet export) — same per-tool rollup as build_data
+# --------------------------------------------------------------------------- #
+_CSV_COLUMNS = [
+    "provider",
+    "tool",
+    "description",
+    "input_tokens",
+    "output_tokens",
+    "total_tokens",
+    "cost_usd",
+    "billing",
+]
+
+
+def build_csv(data: dict) -> str:
+    """Render the per-tool detail from ``build_data`` as CSV text.
+
+    Consumes the same JSON snapshot the API and HTML use, so the numbers match
+    every other artifact. A trailing TOTAL row reconciles with the summary.
+    """
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=_CSV_COLUMNS, extrasaction="ignore")
+    writer.writeheader()
+    for tool in data.get("tools", []):
+        writer.writerow({col: tool.get(col, "") for col in _CSV_COLUMNS})
+
+    summary = data.get("summary", {})
+    writer.writerow({
+        "provider": "TOTAL",
+        "tool": "",
+        "description": "",
+        "input_tokens": "",
+        "output_tokens": "",
+        "total_tokens": summary.get("usage_tokens", 0),
+        "cost_usd": summary.get("usage_cost_usd", 0),
+        "billing": "",
+    })
+    return buf.getvalue()
 
 
 # --------------------------------------------------------------------------- #
